@@ -7,18 +7,21 @@
 
 class AP_RangeFinder_USD1_CAN : public AP_RangeFinder_Backend_CAN {
 public:
-
-    AP_RangeFinder_USD1_CAN(RangeFinder::RangeFinder_State &_state, AP_RangeFinder_Params &_params);
+    AP_RangeFinder_USD1_CAN(RangeFinder::RangeFinder_State &_state, AP_RangeFinder_Params &_params) :
+        AP_RangeFinder_Backend_CAN(_state, _params, AP_CAN::Protocol::USD1, "usd1")
+    {
+    }
 
     // handler for incoming frames
     bool handle_frame(AP_HAL::CANFrame &frame) override;
 
     static const struct AP_Param::GroupInfo var_info[];
 
-private:
+protected:
 
-    static RangeFinder_MultiCAN *multican;
-
+    MAV_DISTANCE_SENSOR _get_mav_distance_sensor_type() const override {
+        return MAV_DISTANCE_SENSOR_RADAR;
+    }
 };
 
 #endif  // AP_RANGEFINDER_USD1_CAN_ENABLED

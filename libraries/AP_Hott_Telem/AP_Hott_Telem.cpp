@@ -109,6 +109,7 @@ void AP_Hott_Telem::send_EAM(void)
         uint8_t stop_byte = 0x7D;     //#44 stop
     } msg {};
 
+#if AP_BATTERY_ENABLED
     const AP_BattMonitor &battery = AP::battery();
     if (battery.num_instances() > 0) {
         msg.batt1_voltage = uint16_t(battery.voltage(0) * 10);
@@ -125,6 +126,7 @@ void AP_Hott_Telem::send_EAM(void)
     if (battery.consumed_mah(used_mah)) {
         msg.batt_used = used_mah * 0.1;
     }
+#endif  // AP_BATTERY_ENABLED
 
     const AP_Baro &baro = AP::baro();
     msg.temp1 = uint8_t(baro.get_temperature(0) + 20.5);
@@ -164,9 +166,9 @@ void AP_Hott_Telem::send_EAM(void)
     }
 
 #if AP_AIRSPEED_ENABLED
-    AP_Airspeed *airspeed = AP_Airspeed::get_singleton();
-    if (airspeed && airspeed->healthy()) {
-        msg.speed = uint16_t(airspeed->get_airspeed() * 3.6 + 0.5);
+    const AP_Airspeed &airspeed = AP::airspeed();
+    if (airspeed.healthy()) {
+        msg.speed = uint16_t(airspeed.get_airspeed() * 3.6 + 0.5);
     } else {
         WITH_SEMAPHORE(ahrs.get_semaphore());
         msg.speed = uint16_t(ahrs.groundspeed() * 3.6 + 0.5);
@@ -356,14 +358,13 @@ void AP_Hott_Telem::send_Vario(void)
     }
     if (hal.util->get_soft_armed()) {
         strncpy(msg.text[1], "ARMED", sizeof(msg.text[1]));
+#if AP_MISSION_ENABLED
         if (strncmp(fltmode, "AUTO", sizeof(fltmode)) == 0) {
-            const AP_Mission *mission = AP::mission();
-            if (mission) {
-                char wp[10] {};
-                snprintf(wp, sizeof(wp), "WP %3u", mission->get_current_nav_index());
-                memcpy(msg.text[2], wp, sizeof(msg.text[2]));
-            }
+            char wp[10] {};
+            snprintf(wp, sizeof(wp), "WP %3u", AP::mission().get_current_nav_index());
+            memcpy(msg.text[2], wp, sizeof(msg.text[2]));
         }
+#endif  // AP_MISSION_ENABLED
     } else {
         strncpy(msg.text[1], "DISARM", sizeof(msg.text[1]));
         const char *ck = AP_Notify::flags.pre_arm_check ? "CK:PASS" : "CK:FAIL";

@@ -134,10 +134,7 @@ MAV_RESULT AP_Frsky_MAVliteMsgHandler::handle_command_preflight_calibration_baro
     GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Barometer calibration complete");
 
 #if AP_AIRSPEED_ENABLED
-    AP_Airspeed *airspeed = AP_Airspeed::get_singleton();
-    if (airspeed != nullptr) {
-        airspeed->calibrate(false);
-    }
+    AP::airspeed().calibrate(false);
 #endif
 
     return MAV_RESULT_ACCEPTED;
@@ -153,10 +150,10 @@ MAV_RESULT AP_Frsky_MAVliteMsgHandler::handle_command_do_fence_enable(const mavl
 
     switch ((uint16_t)mav_command_long.param1) {
         case 0:
-            fence->enable(false);
+            fence->enable_configured(false);
             return MAV_RESULT_ACCEPTED;
         case 1:
-            fence->enable(true);
+            fence->enable_configured(true);
             return MAV_RESULT_ACCEPTED;
         default:
             return MAV_RESULT_FAILED;

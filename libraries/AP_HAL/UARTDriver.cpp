@@ -2,6 +2,7 @@
   implement generic UARTDriver code, including port locking
  */
 #include "AP_HAL.h"
+#include <AP_Logger/AP_Logger.h>
 
 void AP_HAL::UARTDriver::begin(uint32_t baud, uint16_t rxSpace, uint16_t txSpace)
 {
@@ -152,3 +153,128 @@ bool AP_HAL::UARTDriver::discard_input()
     }
     return _discard_input();
 }
+
+/*
+  changing the line settings restarts the UART on some boards, which
+  would lose data for the user of a locked port, so they are only
+  allowed with the write key
+ */
+bool AP_HAL::UARTDriver::set_options(uint16_t options)
+{
+    return set_options_locked(options, 0);
+}
+
+bool AP_HAL::UARTDriver::set_options_locked(uint16_t options, uint32_t write_key)
+{
+    if (lock_write_key != 0 && write_key != lock_write_key) {
+        return false;
+    }
+    return _set_options(options);
+}
+
+void AP_HAL::UARTDriver::set_flow_control(enum flow_control flow_control_setting)
+{
+    if (lock_write_key != 0) {
+        return;
+    }
+    _set_flow_control(flow_control_setting);
+}
+
+void AP_HAL::UARTDriver::configure_parity(uint8_t v)
+{
+    configure_parity_locked(v, 0);
+}
+
+void AP_HAL::UARTDriver::configure_parity_locked(uint8_t v, uint32_t write_key)
+{
+    if (lock_write_key != 0 && write_key != lock_write_key) {
+        return;
+    }
+    _configure_parity(v);
+}
+
+void AP_HAL::UARTDriver::set_stop_bits(int n)
+{
+    set_stop_bits_locked(n, 0);
+}
+
+void AP_HAL::UARTDriver::set_stop_bits_locked(int n, uint32_t write_key)
+{
+    if (lock_write_key != 0 && write_key != lock_write_key) {
+        return;
+    }
+    _set_stop_bits(n);
+}
+
+/*
+  default implementation of receive_time_constraint_us() will be used
+  for subclasses that don't implement the call (eg. network
+  sockets). Best we can do is to use the current timestamp as we don't
+  know the transport delay
+ */
+uint64_t AP_HAL::UARTDriver::receive_time_constraint_us(uint16_t nbytes)
+{
+    return AP_HAL::micros64();
+}
+
+// Helper to check if flow control is enabled given the passed setting
+bool AP_HAL::UARTDriver::flow_control_enabled(enum flow_control flow_control_setting) const
+{
+    switch(flow_control_setting) {
+        case FLOW_CONTROL_ENABLE:
+        case FLOW_CONTROL_AUTO:
+            return true;
+        case FLOW_CONTROL_DISABLE:
+        case FLOW_CONTROL_RTS_DE:
+            break;
+    }
+    return false;
+}
+
+uint8_t AP_HAL::UARTDriver::get_parity(void)
+{
+    return AP_HAL::UARTDriver::parity;
+}
+
+#if HAL_UART_STATS_ENABLED
+// Take cumulative bytes and return the change since last call
+uint32_t AP_HAL::UARTDriver::StatsTracker::ByteTracker::update(uint32_t bytes)
+{
+    const uint32_t change = bytes - last_bytes;
+    last_bytes = bytes;
+    return change;
+}
+
+#if HAL_LOGGING_ENABLED
+// Write UART log message
+void AP_HAL::UARTDriver::log_stats(const uint8_t inst, StatsTracker &stats, const uint32_t dt_ms)
+{
+    // get totals
+    const uint32_t total_tx_bytes = get_total_tx_bytes();
+    const uint32_t total_rx_bytes = get_total_rx_bytes();
+
+    // Don't log if we have never seen data
+    if ((total_tx_bytes == 0) && (total_rx_bytes == 0)) {
+        // This could be wrong if we happen to wrap both tx and rx to zero at exactly the same time
+        // In that very unlikely case one log will be missed
+        return;
+    }
+
+    // Update tracking
+    const uint32_t tx_bytes = stats.tx.update(total_tx_bytes);
+    const uint32_t rx_bytes = stats.rx.update(total_rx_bytes);
+    const uint32_t rx_dropped_bytes = stats.rx_dropped.update(get_total_dropped_rx_bytes());
+
+    // Assemble struct and log
+    struct log_UART pkt {
+        LOG_PACKET_HEADER_INIT(LOG_UART_MSG),
+        time_us  : AP_HAL::micros64(),
+        instance : inst,
+        tx_rate  : float((tx_bytes * 1000) / dt_ms),
+        rx_rate  : float((rx_bytes * 1000) / dt_ms),
+        rx_drop_rate : float((rx_dropped_bytes * 1000) / dt_ms),
+    };
+    AP::logger().WriteBlock(&pkt, sizeof(pkt));
+}
+#endif // HAL_LOGGING_ENABLED
+#endif // HAL_UART_STATS_ENABLED

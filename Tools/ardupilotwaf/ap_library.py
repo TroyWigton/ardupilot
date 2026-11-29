@@ -12,6 +12,9 @@
 #
 # You should have received a copy of the GNU General Public License along
 # with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+# flake8: noqa
+
 """
 Waf tool for Ardupilot libraries. The function bld.ap_library() creates the
 necessary task generators for creating the objects of a library for a vehicle.
@@ -29,7 +32,7 @@ vehicle-related headers and fails the build if they do.
 import os
 import re
 
-from waflib import Errors, Task, Utils
+from waflib import Errors, Task, Utils, Logs
 from waflib.Configure import conf
 from waflib.TaskGen import after_method, before_method, feature
 from waflib.Tools import c_preproc
@@ -52,9 +55,10 @@ def _vehicle_index(vehicle):
     return _vehicle_indexes[vehicle]
 
 # note that AP_NavEKF3_core.h is needed for AP_NavEKF3_feature.h
-_vehicle_macros = ['SKETCHNAME', 'SKETCH', 'APM_BUILD_DIRECTORY',
+_vehicle_macros = ['APM_BUILD_DIRECTORY', 'AP_BUILD_TARGET_NAME',
                    'APM_BUILD_TYPE', 'APM_BUILD_COPTER_OR_HELI',
-                   'AP_NavEKF3_core.h', 'lua_generated_bindings.h']
+                   'AP_NavEKF3_core.h', 'lua_generated_bindings.h',
+                   'AP_InertialSensor_rate_config.h']
 _macros_re = re.compile(r'\b(%s)\b' % '|'.join(_vehicle_macros))
 
 # some cpp files are not available at the time we run this check so need to be
@@ -85,14 +89,18 @@ def _depends_on_vehicle(bld, source_node):
     return _depends_on_vehicle_cache[path]
 
 @conf
-def ap_library(bld, library, vehicle):
+def ap_library(bld, library, vehicle, build_type=None):
+    # vehicle-dependent objects are compiled once per build type, so
+    # copter and heli (both from ArduCopter) do not share them
+    variant = build_type or vehicle
+
     try:
         common_tg = bld.get_tgen_by_name(_common_tgen_name(library))
     except Errors.WafError:
         common_tg = None
 
     try:
-        vehicle_tg = bld.get_tgen_by_name(_vehicle_tgen_name(library, vehicle))
+        vehicle_tg = bld.get_tgen_by_name(_vehicle_tgen_name(library, variant))
     except Errors.WafError:
         vehicle_tg = None
 
@@ -137,10 +145,10 @@ def ap_library(bld, library, vehicle):
         kw = dict(bld.env.AP_LIBRARIES_OBJECTS_KW)
         kw['features'] = kw.get('features', []) + ['ap_library_object']
         kw.update(
-            name=_vehicle_tgen_name(library, vehicle),
+            name=_vehicle_tgen_name(library, variant),
             source=source,
-            defines=ap.get_legacy_defines(vehicle, bld),
-            idx=_vehicle_index(vehicle),
+            defines=ap.get_legacy_defines(vehicle, build_type),
+            idx=_vehicle_index(variant),
         )
         bld.objects(**kw)
 
@@ -150,14 +158,15 @@ def process_ap_libraries(self):
     self.use = Utils.to_list(getattr(self, 'use', []))
     libraries = Utils.to_list(getattr(self, 'ap_libraries', []))
     vehicle = getattr(self, 'ap_vehicle', None)
+    variant = getattr(self, 'ap_build_type', None) or vehicle
 
     for l in libraries:
         self.use.append(_common_tgen_name(l))
         if vehicle:
-            self.use.append(_vehicle_tgen_name(l, vehicle))
+            self.use.append(_vehicle_tgen_name(l, variant))
 
 @before_method('process_source')
-@feature('cxxstlib')
+@feature('cxxstlib', 'ap_dynamic_source')
 def dynamic_post(self):
     if not getattr(self, 'dynamic_source', None):
         return
@@ -174,6 +183,12 @@ class ap_library_check_headers(Task.Task):
         'libraries/AP_Scripting/lua_generated_bindings.h',
         'libraries/AP_NavEKF3/AP_NavEKF3_feature.h',
         'libraries/AP_LandingGear/AP_LandingGear_config.h',
+        'libraries/AP_InertialSensor/AP_InertialSensor_rate_config.h',
+        # AP_OA_SCRIPTING_ENABLED gates scripted detect-and-avoid: the AP_OAScripting
+        # library, the AP_Avoidance queries it calls and the AVD_ parameters those
+        # read.  It is ArduPlane-only, so its definition needs APM_BUILD_TYPE, and it
+        # must be in a header so the classes are not even declared on other vehicles.
+        'libraries/AP_Avoidance/AP_Avoidance_config.h',
     )
     whitelist = tuple(os.path.join(*p.split('/')) for p in whitelist)
 
@@ -194,9 +209,7 @@ class ap_library_check_headers(Task.Task):
         bld = self.generator.bld
         # force scan() to be called
         bld.imp_sigs[self.uid()] = None
-        s = super(ap_library_check_headers, self).signature()
-        bld.ap_persistent_task_sigs[self.uid()] = s
-        return s
+        return super(ap_library_check_headers, self).signature()
 
     def scan(self):
         r = []
@@ -206,6 +219,8 @@ class ap_library_check_headers(Task.Task):
 
         # force dependency scan, if necessary
         self.compiled_task.signature()
+        if not self.compiled_task.uid() in self.generator.bld.node_deps:
+            return r, []
         for n in self.generator.bld.node_deps[self.compiled_task.uid()]:
             # using common Node methods doesn't work here
             p = n.abspath()
@@ -252,10 +267,12 @@ def custom_flags_check(tgen):
     if not tgen.name.startswith("objs/"):
         return
     libname = tgen.name[5:]
+    # append_value() copies the list into this task generator's env first,
+    # extend() would also change the list it shares with every other one
     if libname in tgen.env.AP_LIB_EXTRA_CXXFLAGS:
-        tgen.env.CXXFLAGS.extend(tgen.env.AP_LIB_EXTRA_CXXFLAGS[libname])
+        tgen.env.append_value('CXXFLAGS', tgen.env.AP_LIB_EXTRA_CXXFLAGS[libname])
     if libname in tgen.env.AP_LIB_EXTRA_CFLAGS:
-        tgen.env.CFLAGS.extend(tgen.env.AP_LIB_EXTRA_CFLAGS[libname])
+        tgen.env.append_value('CFLAGS', tgen.env.AP_LIB_EXTRA_CFLAGS[libname])
 
 
 def double_precision_check(tasks):
@@ -273,13 +290,7 @@ def double_precision_check(tasks):
             double_library = t.env.DOUBLE_PRECISION_LIBRARIES.get(src[0],False)
 
             if double_library or src in double_tasks:
-                t.env.CXXFLAGS = t.env.CXXFLAGS[:]
-                for opt in ['-fsingle-precision-constant', '-cl-single-precision-constant']:
-                    try:
-                        t.env.CXXFLAGS.remove(opt)
-                    except ValueError:
-                        pass
-                t.env.CXXFLAGS.append("-DALLOW_DOUBLE_MATH_FUNCTIONS")
+                t.env.CXXFLAGS = ap.set_double_precision_flags(t.env.CXXFLAGS)
 
 
 def gsoap_library_check(bld, tasks):
@@ -318,6 +329,63 @@ def ap_library_register_for_check(self):
     for t in self.compiled_tasks:
         tsk = self.create_task('ap_library_check_headers')
         tsk.compiled_task = t
+
+def write_compilation_database(bld):
+    """
+    Write the compilation database as JSON, once the build has succeeded
+    """
+    database_file = bld.bldnode.find_or_declare('compile_commands.json')
+    # don't remove the file at clean
+
+    try:
+        old_root = database_file.read_json()
+    except IOError:
+        old_root = []
+    # keep entries from other targets, but not for removed source files
+    compile_cmd_db = dict((x['file'], x) for x in old_root
+                          if os.path.exists(os.path.join(x['directory'], x['file'])))
+
+    # every compile task of this build is listed, up to date or not, so
+    # running them with exec_command disabled only computes last_cmd
+    def exec_command(*k, **kw):
+        return 0
+
+    compile_classes = tuple(y for y in [Task.classes.get(x) for x in ('c', 'cxx')] if y)
+    for task in bld.compilation_database_tasks:
+        if not isinstance(task, compile_classes):
+            continue
+        task.exec_command = exec_command
+        try:
+            task.run()
+        finally:
+            del task.exec_command
+        f_node = task.inputs[0]
+        filename = f_node.path_from(task.get_cwd())
+        entry = {
+            "directory": task.get_cwd().abspath(),
+            "arguments": task.last_cmd,
+            "file": filename,
+        }
+        compile_cmd_db[filename] = entry
+    root = list(compile_cmd_db.values())
+    if root == old_root:
+        return
+    Logs.info('Build commands will be stored in %s', database_file.path_from(bld.path))
+    database_file.write_json(root)
+
+@feature('c', 'cxx')
+@after_method('process_source')
+def collect_compilation_database_tasks(self):
+    # gather the compile tasks of the task generators this build uses;
+    # compile_commands.json is written once, after a successful build
+    # (see write_compilation_database)
+    if not hasattr(self, 'bld'):
+        return
+    bld = self.bld
+    if not hasattr(bld, 'compilation_database_tasks'):
+        bld.compilation_database_tasks = []
+        bld.add_post_fun(write_compilation_database)
+    bld.compilation_database_tasks.extend(getattr(self, 'compiled_tasks', []))
 
 def configure(cfg):
     cfg.env.AP_LIBRARIES_OBJECTS_KW = dict()

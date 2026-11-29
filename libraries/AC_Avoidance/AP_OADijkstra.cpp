@@ -13,6 +13,10 @@
    along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "AC_Avoidance_config.h"
+
+#if AP_OAPATHPLANNER_DIJKSTRA_ENABLED
+
 #include "AP_OADijkstra.h"
 #include "AP_OAPathPlanner.h"
 
@@ -29,30 +33,41 @@
 #define OA_DIJKSTRA_ERROR_REPORTING_INTERVAL_MS         5000    // failure messages sent to GCS every 5 seconds
 
 /// Constructor
-AP_OADijkstra::AP_OADijkstra(AP_Int16 &options) :
-        _options(options),
+AP_OADijkstra::AP_OADijkstra(AP_UInt16 &options) :
         _inclusion_polygon_pts(OA_DIJKSTRA_EXPANDING_ARRAY_ELEMENTS_PER_CHUNK),
         _exclusion_polygon_pts(OA_DIJKSTRA_EXPANDING_ARRAY_ELEMENTS_PER_CHUNK),
         _exclusion_circle_pts(OA_DIJKSTRA_EXPANDING_ARRAY_ELEMENTS_PER_CHUNK),
         _short_path_data(OA_DIJKSTRA_EXPANDING_ARRAY_ELEMENTS_PER_CHUNK),
-        _path(OA_DIJKSTRA_EXPANDING_ARRAY_ELEMENTS_PER_CHUNK)
+        _path(OA_DIJKSTRA_EXPANDING_ARRAY_ELEMENTS_PER_CHUNK),
+        _options(options)
 {
 }
 
 // calculate a destination to avoid fences
-// returns DIJKSTRA_STATE_SUCCESS and populates origin_new and destination_new if avoidance is required
-AP_OADijkstra::AP_OADijkstra_State AP_OADijkstra::update(const Location &current_loc, const Location &destination, Location& origin_new, Location& destination_new)
+// returns DIJKSTRA_STATE_SUCCESS and populates origin_new, destination_new and next_destination_new if avoidance is required
+// next_destination_new will be non-zero if there is a next destination
+// dest_to_next_dest_clear will be set to true if the path from (the input) destination to (input) next_destination is clear
+AP_OADijkstra::AP_OADijkstra_State AP_OADijkstra::update(const Location &current_loc,
+                                                         const Location &destination,
+                                                         const Location &next_destination,
+                                                         Location& origin_new,
+                                                         Location& destination_new,
+                                                         Location& next_destination_new,
+                                                         bool& dest_to_next_dest_clear)
 {
     WITH_SEMAPHORE(AP::fence()->polyfence().get_loaded_fence_semaphore());
 
     // avoidance is not required if no fences
     if (!some_fences_enabled()) {
+        dest_to_next_dest_clear = _dest_to_next_dest_clear = true;
         Write_OADijkstra(DIJKSTRA_STATE_NOT_REQUIRED, 0, 0, 0, destination, destination);
         return DIJKSTRA_STATE_NOT_REQUIRED;
     }
 
     // no avoidance required if destination is same as current location
     if (current_loc.same_latlon_as(destination)) {
+        // we do not check path to next destination so conservatively set to false
+        dest_to_next_dest_clear = _dest_to_next_dest_clear = false;
         Write_OADijkstra(DIJKSTRA_STATE_NOT_REQUIRED, 0, 0, 0, destination, destination);
         return DIJKSTRA_STATE_NOT_REQUIRED;
     }
@@ -79,43 +94,46 @@ AP_OADijkstra::AP_OADijkstra_State AP_OADijkstra::update(const Location &current
     }
 
     // create inner polygon fence
-    AP_OADijkstra_Error error_id;
     if (!_inclusion_polygon_with_margin_ok) {
-        _inclusion_polygon_with_margin_ok = create_inclusion_polygon_with_margin(_polyfence_margin * 100.0f, error_id);
+        _inclusion_polygon_with_margin_ok = create_inclusion_polygon_with_margin(_polyfence_margin * 100.0f, _error_id);
         if (!_inclusion_polygon_with_margin_ok) {
-            report_error(error_id);
-            Write_OADijkstra(DIJKSTRA_STATE_ERROR, (uint8_t)error_id, 0, 0, destination, destination);
+            dest_to_next_dest_clear = _dest_to_next_dest_clear = false;
+            report_error(_error_id);
+            Write_OADijkstra(DIJKSTRA_STATE_ERROR, (uint8_t)_error_id, 0, 0, destination, destination);
             return DIJKSTRA_STATE_ERROR;
         }
     }
 
     // create exclusion polygon outer fence
     if (!_exclusion_polygon_with_margin_ok) {
-        _exclusion_polygon_with_margin_ok = create_exclusion_polygon_with_margin(_polyfence_margin * 100.0f, error_id);
+        _exclusion_polygon_with_margin_ok = create_exclusion_polygon_with_margin(_polyfence_margin * 100.0f, _error_id);
         if (!_exclusion_polygon_with_margin_ok) {
-            report_error(error_id);
-            Write_OADijkstra(DIJKSTRA_STATE_ERROR, (uint8_t)error_id, 0, 0, destination, destination);
+            dest_to_next_dest_clear = _dest_to_next_dest_clear = false;
+            report_error(_error_id);
+            Write_OADijkstra(DIJKSTRA_STATE_ERROR, (uint8_t)_error_id, 0, 0, destination, destination);
             return DIJKSTRA_STATE_ERROR;
         }
     }
 
     // create exclusion circle points
     if (!_exclusion_circle_with_margin_ok) {
-        _exclusion_circle_with_margin_ok = create_exclusion_circle_with_margin(_polyfence_margin * 100.0f, error_id);
+        _exclusion_circle_with_margin_ok = create_exclusion_circle_with_margin(_polyfence_margin * 100.0f, _error_id);
         if (!_exclusion_circle_with_margin_ok) {
-            report_error(error_id);
-            Write_OADijkstra(DIJKSTRA_STATE_ERROR, (uint8_t)error_id, 0, 0, destination, destination);
+            dest_to_next_dest_clear = _dest_to_next_dest_clear = false;
+            report_error(_error_id);
+            Write_OADijkstra(DIJKSTRA_STATE_ERROR, (uint8_t)_error_id, 0, 0, destination, destination);
             return DIJKSTRA_STATE_ERROR;
         }
     }
 
     // create visgraph for all fence (with margin) points
     if (!_polyfence_visgraph_ok) {
-        _polyfence_visgraph_ok = create_fence_visgraph(error_id);
+        _polyfence_visgraph_ok = create_fence_visgraph(_error_id);
         if (!_polyfence_visgraph_ok) {
             _shortest_path_ok = false;
-            report_error(error_id);
-            Write_OADijkstra(DIJKSTRA_STATE_ERROR, (uint8_t)error_id, 0, 0, destination, destination);
+            dest_to_next_dest_clear = _dest_to_next_dest_clear = false;
+            report_error(_error_id);
+            Write_OADijkstra(DIJKSTRA_STATE_ERROR, (uint8_t)_error_id, 0, 0, destination, destination);
             return DIJKSTRA_STATE_ERROR;
         }
         // reset logging count to restart logging updated graph
@@ -133,36 +151,63 @@ AP_OADijkstra::AP_OADijkstra_State AP_OADijkstra::update(const Location &current
         }
     }
 
-    // rebuild path if destination has changed
-    if (!destination.same_latlon_as(_destination_prev)) {
+    // rebuild path if destination or next_destination has changed
+    if (!destination.same_latlon_as(_destination_prev) || !next_destination.same_latlon_as(_next_destination_prev)) {
         _destination_prev = destination;
+        _next_destination_prev = next_destination;
         _shortest_path_ok = false;
     }
 
     // calculate shortest path from current_loc to destination
     if (!_shortest_path_ok) {
-        _shortest_path_ok = calc_shortest_path(current_loc, destination, error_id);
+        _shortest_path_ok = calc_shortest_path(current_loc, destination, _error_id);
         if (!_shortest_path_ok) {
-            report_error(error_id);
-            Write_OADijkstra(DIJKSTRA_STATE_ERROR, (uint8_t)error_id, 0, 0, destination, destination);
+            dest_to_next_dest_clear = _dest_to_next_dest_clear = false;
+            report_error(_error_id);
+            Write_OADijkstra(DIJKSTRA_STATE_ERROR, (uint8_t)_error_id, 0, 0, destination, destination);
             return DIJKSTRA_STATE_ERROR;
         }
-        // start from 2nd point on path (first is the original origin)
-        _path_idx_returned = 1;
+        // start from the 2nd point on the path because the first is the vehicle's own position.
+        // if the origin was moved inside the fence then the first point is the entry point,
+        // which the vehicle has not reached yet, so it must be returned as a destination
+        _path_idx_returned = _path_source_relocated ? 0 : 1;
+
+        // check if path from destination to next_destination intersects with a fence
+        _dest_to_next_dest_clear = false;
+        if (!next_destination.is_zero()) {
+            Vector2f seg_start, seg_end;
+            if (destination.get_vector_xy_from_origin_NE_cm(seg_start) &&
+                next_destination.get_vector_xy_from_origin_NE_cm(seg_end)) {
+                _dest_to_next_dest_clear = !intersects_fence(seg_start, seg_end);
+            }
+        }
     }
 
-    // path has been created, return latest point
+    // path has been created, return latest point.  the last point is the destination, which the
+    // vehicle flies to directly, unless it was moved inside the fence.  then the last point is the
+    // exit point, which the vehicle must reach before flying on to the destination
     Vector2f dest_pos;
-    if (get_shortest_path_point(_path_idx_returned, dest_pos)) {
+    uint8_t path_length = get_shortest_path_numpoints();
+    if (!_path_destination_relocated && (path_length > 0)) {
+        path_length--;
+    }
+    if ((_path_idx_returned < path_length) && get_shortest_path_point(_path_idx_returned, dest_pos)) {
 
-        // for the first point return origin as current_loc
+        // the origin is the previous point on the path.  the first point is only returned when it is
+        // the entry point into the fence, and its origin is where the vehicle was when the path was calculated
         Vector2f origin_pos;
-        if ((_path_idx_returned > 0) && get_shortest_path_point(_path_idx_returned-1, origin_pos)) {
+        bool origin_valid;
+        if (_path_idx_returned == 0) {
+            origin_pos = _path_vehicle_origin;
+            origin_valid = true;
+        } else {
+            origin_valid = get_shortest_path_point(_path_idx_returned-1, origin_pos);
+        }
+        if (origin_valid) {
             // convert offset from ekf origin to Location
             Location temp_loc(Vector3f{origin_pos.x, origin_pos.y, 0.0}, Location::AltFrame::ABOVE_ORIGIN);
             origin_new = temp_loc;
         } else {
-            // for first point use current loc as origin
             origin_new = current_loc;
         }
 
@@ -172,6 +217,23 @@ AP_OADijkstra::AP_OADijkstra_State AP_OADijkstra::update(const Location &current
         destination_new.lat = temp_loc.lat;
         destination_new.lng = temp_loc.lng;
 
+        // provide next destination to allow smooth cornering
+        next_destination_new.zero();
+        Vector2f next_dest_pos;
+        if ((_path_idx_returned + 1 < path_length) && get_shortest_path_point(_path_idx_returned + 1, next_dest_pos)) {
+            // convert offset from ekf origin to Location
+            Location next_loc(Vector3f{next_dest_pos.x, next_dest_pos.y, 0.0}, Location::AltFrame::ABOVE_ORIGIN);
+            next_destination_new = destination;
+            next_destination_new.lat = next_loc.lat;
+            next_destination_new.lng = next_loc.lng;
+        } else {
+            // return destination as next_destination
+            next_destination_new = destination;
+        }
+
+        // path to next destination clear state is still valid from previous calcs (was calced along with shortest path)
+        dest_to_next_dest_clear = _dest_to_next_dest_clear;
+
         // check if we should advance to next point for next iteration
         const bool near_oa_wp = current_loc.get_distance(destination_new) <= 2.0f;
         const bool past_oa_wp = current_loc.past_interval_finish_line(origin_new, destination_new);
@@ -179,11 +241,13 @@ AP_OADijkstra::AP_OADijkstra_State AP_OADijkstra::update(const Location &current
             _path_idx_returned++;
         }
         // log success
-        Write_OADijkstra(DIJKSTRA_STATE_SUCCESS, 0, _path_idx_returned, _path_numpoints, destination, destination_new);
+        Write_OADijkstra(DIJKSTRA_STATE_SUCCESS, 0, _path_idx_returned, get_shortest_path_numpoints(), destination, destination_new);
         return DIJKSTRA_STATE_SUCCESS;
     }
 
     // we have reached the destination so avoidance is no longer required
+    // path to next destination clear state is still valid from previous calcs
+    dest_to_next_dest_clear = _dest_to_next_dest_clear;
     Write_OADijkstra(DIJKSTRA_STATE_NOT_REQUIRED, 0, 0, 0, destination, destination);
     return DIJKSTRA_STATE_NOT_REQUIRED;
 }
@@ -334,7 +398,7 @@ bool AP_OADijkstra::create_inclusion_polygon_with_margin(float margin_cm, AP_OAD
             }
 
             // don't add points in corners
-            if (fabsf(intermediate_pt.angle() - before_pt.angle()) < M_PI_2) {
+            if (fabsf(wrap_PI(intermediate_pt.angle() - before_pt.angle())) < M_PI_2) {
                 continue;
             }
 
@@ -435,7 +499,7 @@ bool AP_OADijkstra::create_exclusion_polygon_with_margin(float margin_cm, AP_OAD
             }
 
             // don't add points in corners
-            if (fabsf(intermediate_pt.angle() - before_pt.angle()) < M_PI_2) {
+            if (fabsf(wrap_PI(intermediate_pt.angle() - before_pt.angle())) < M_PI_2) {
                 continue;
             }
 
@@ -562,6 +626,12 @@ bool AP_OADijkstra::get_point(uint16_t index, Vector2f &point) const
 // returns true if line segment intersects polygon or circular fence
 bool AP_OADijkstra::intersects_fence(const Vector2f &seg_start, const Vector2f &seg_end) const
 {
+    return intersects_inclusion(seg_start, seg_end) || intersects_exclusion(seg_start, seg_end, false);
+}
+
+// returns true if line segment intersects an inclusion polygon or circle
+bool AP_OADijkstra::intersects_inclusion(const Vector2f &seg_start, const Vector2f &seg_end) const
+{
     // return immediately if fence is not enabled
     const AC_Fence *fence = AC_Fence::get_singleton();
     if (fence == nullptr) {
@@ -572,17 +642,6 @@ bool AP_OADijkstra::intersects_fence(const Vector2f &seg_start, const Vector2f &
     uint16_t num_points = 0;
     for (uint8_t i = 0; i < fence->polyfence().get_inclusion_polygon_count(); i++) {
         const Vector2f* boundary = fence->polyfence().get_inclusion_polygon(i, num_points);
-        if (boundary != nullptr) {
-            Vector2f intersection;
-            if (Polygon_intersects(boundary, num_points, seg_start, seg_end, intersection)) {
-                return true;
-            }
-        }
-    }
-
-    // determine if segment crosses any of the exclusion polygons
-    for (uint8_t i = 0; i < fence->polyfence().get_exclusion_polygon_count(); i++) {
-        const Vector2f* boundary = fence->polyfence().get_exclusion_polygon(i, num_points);
         if (boundary != nullptr) {
             Vector2f intersection;
             if (Polygon_intersects(boundary, num_points, seg_start, seg_end, intersection)) {
@@ -607,16 +666,74 @@ bool AP_OADijkstra::intersects_fence(const Vector2f &seg_start, const Vector2f &
         }
     }
 
+    // if we got this far then no intersection
+    return false;
+}
+
+// returns true if a segment that starts inside a polygon crosses the polygon's boundary again after leaving it
+static bool segment_reenters_polygon(const Vector2f *boundary, uint16_t num_points, const Vector2f &seg_start, const Vector2f &seg_end)
+{
+    if (Polygon_complete(boundary, num_points)) {
+        num_points--;
+    }
+    float first_dist_cm = FLT_MAX;
+    float last_dist_cm = -FLT_MAX;
+    for (uint16_t i = 0; i < num_points; i++) {
+        Vector2f intersection;
+        if (Vector2f::segment_intersection(boundary[i], boundary[(i + 1) % num_points], seg_start, seg_end, intersection)) {
+            const float dist_cm = (intersection - seg_start).length();
+            first_dist_cm = MIN(first_dist_cm, dist_cm);
+            last_dist_cm = MAX(last_dist_cm, dist_cm);
+        }
+    }
+    // crossings within 1cm are one crossing, e.g. both edges meeting at a vertex the segment passes through
+    return (last_dist_cm - first_dist_cm) > 1.0f;
+}
+
+// returns true if line segment intersects an exclusion polygon or circle.  if allow_leaving_start_zone
+// is true then a segment may leave the exclusion zone it starts in but not cross back into it
+bool AP_OADijkstra::intersects_exclusion(const Vector2f &seg_start, const Vector2f &seg_end, bool allow_leaving_start_zone) const
+{
+    // return immediately if fence is not enabled
+    const AC_Fence *fence = AC_Fence::get_singleton();
+    if (fence == nullptr) {
+        return false;
+    }
+
+    // determine if segment crosses any of the exclusion polygons
+    uint16_t num_points = 0;
+    for (uint8_t i = 0; i < fence->polyfence().get_exclusion_polygon_count(); i++) {
+        const Vector2f* boundary = fence->polyfence().get_exclusion_polygon(i, num_points);
+        if (boundary != nullptr) {
+            if (allow_leaving_start_zone && !Polygon_outside(seg_start, boundary, num_points)) {
+                if (segment_reenters_polygon(boundary, num_points, seg_start, seg_end)) {
+                    return true;
+                }
+                continue;
+            }
+            Vector2f intersection;
+            if (Polygon_intersects(boundary, num_points, seg_start, seg_end, intersection)) {
+                return true;
+            }
+        }
+    }
+
     // determine if segment crosses any of the exclusion circles
     for (uint8_t i = 0; i < fence->polyfence().get_exclusion_circle_count(); i++) {
         Vector2f center_pos_cm;
         float radius;
         if (fence->polyfence().get_exclusion_circle(i, center_pos_cm, radius)) {
+            const float radius_cm = radius * 100.0f;
+            // a straight segment leaves a circle at most once
+            if (allow_leaving_start_zone && ((seg_start - center_pos_cm).length() < radius_cm)) {
+                continue;
+            }
+
             // calculate distance between circle's center and segment
             const float dist_cm = Vector2f::closest_distance_between_line_and_point(seg_start, seg_end, center_pos_cm);
 
             // intersects if distance is less than radius
-            if (dist_cm <= (radius * 100.0f)) {
+            if (dist_cm <= radius_cm) {
                 return true;
             }
         }
@@ -829,9 +946,55 @@ bool AP_OADijkstra::find_closest_node_idx(node_index &node_idx) const
 // resulting path is stored in _shortest_path array as vector offsets from EKF origin
 bool AP_OADijkstra::calc_shortest_path(const Location &origin, const Location &destination, AP_OADijkstra_Error &err_id)
 {
-    // convert origin and destination to offsets from EKF origin
-    if (!origin.get_vector_xy_from_origin_NE(_path_source) || !destination.get_vector_xy_from_origin_NE(_path_destination)) {
+    const AC_Fence *fence = AC_Fence::get_singleton();
+    if (fence == nullptr) {
+        err_id = AP_OADijkstra_Error::DIJKSTRA_ERROR_FENCE_DISABLED;
+        return false;
+    }
+
+    Vector2f origin_cm, destination_cm;
+    if (!origin.get_vector_xy_from_origin_NE_cm(origin_cm) ||
+        !destination.get_vector_xy_from_origin_NE_cm(destination_cm)) {
         err_id = AP_OADijkstra_Error::DIJKSTRA_ERROR_NO_POSITION_ESTIMATE;
+        return false;
+    }
+
+    // if the straight line from origin to destination crosses the fence then replace an origin or
+    // destination that is outside the fence with the closest point within the fence so that a path
+    // can still be planned.  if the straight line is clear it is flown as is, even if both ends are
+    // outside the fence (e.g. an RTL climb that starts outside the fence)
+    Location origin_in_fence = origin;
+    Location destination_in_fence = destination;
+    if (intersects_fence(origin_cm, destination_cm)) {
+        if (!fence->polyfence().get_closest_loc_within_fence(origin, _polyfence_margin * 100.0f, origin_in_fence)) {
+            err_id = AP_OADijkstra_Error::DIJKSTRA_ERROR_COULD_NOT_FIND_PATH;
+            return false;
+        }
+        if (!fence->polyfence().get_closest_loc_within_fence(destination, _polyfence_margin * 100.0f, destination_in_fence)) {
+            err_id = AP_OADijkstra_Error::DIJKSTRA_ERROR_COULD_NOT_FIND_PATH;
+            return false;
+        }
+    }
+
+    // record whether the origin was moved so the entry point can be returned to the vehicle
+    _path_source_relocated = !origin_in_fence.same_latlon_as(origin);
+    _path_vehicle_origin = origin_cm;
+
+    // record whether the destination was moved so the exit point can be returned to the vehicle
+    _path_destination_relocated = !destination_in_fence.same_latlon_as(destination);
+
+    // convert origin and destination to offsets from EKF origin
+    if (!origin_in_fence.get_vector_xy_from_origin_NE_cm(_path_source) ||
+        !destination_in_fence.get_vector_xy_from_origin_NE_cm(_path_destination)) {
+        err_id = AP_OADijkstra_Error::DIJKSTRA_ERROR_NO_POSITION_ESTIMATE;
+        return false;
+    }
+
+    // the legs from the vehicle to the entry point and from the exit point to the destination are flown
+    // directly, so they must not cross an exclusion zone.  a vehicle inside an exclusion zone may leave it
+    if ((_path_source_relocated && intersects_exclusion(origin_cm, _path_source, true)) ||
+        (_path_destination_relocated && intersects_exclusion(_path_destination, destination_cm, false))) {
+        err_id = AP_OADijkstra_Error::DIJKSTRA_ERROR_COULD_NOT_FIND_PATH;
         return false;
     }
 
@@ -934,7 +1097,7 @@ bool AP_OADijkstra::calc_shortest_path(const Location &origin, const Location &d
 }
 
 // return point from final path as an offset (in cm) from the ekf origin
-bool AP_OADijkstra::get_shortest_path_point(uint8_t point_num, Vector2f& pos)
+bool AP_OADijkstra::get_shortest_path_point(uint8_t point_num, Vector2f& pos) const
 {
     if ((_path_numpoints == 0) || (point_num >= _path_numpoints)) {
         return false;
@@ -966,3 +1129,5 @@ bool AP_OADijkstra::convert_node_to_point(const AP_OAVisGraph::OAItemID& id, Vec
 }
 #endif // AP_FENCE_ENABLED
 
+
+#endif  // AP_OAPATHPLANNER_DIJKSTRA_ENABLED

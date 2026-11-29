@@ -14,9 +14,12 @@
  */
 #pragma once
 
+#include <AP_GPS/AP_GPS_FixType.h>
+
 #include <AP_Common/AP_Common.h>
 #include <AP_Param/AP_Param.h>
 #include "AP_Notify_config.h"
+#include <AP_IOMCU/AP_IOMCU.h>
 
 #include "NotifyDevice.h"
 
@@ -25,8 +28,6 @@
 #define RGB_LED_LOW     1
 #define RGB_LED_MEDIUM  2
 #define RGB_LED_HIGH    3
-#define BUZZER_ON       1
-#define BUZZER_OFF      0
 
 #define NOTIFY_TEXT_BUFFER_SIZE 51
 
@@ -100,20 +101,23 @@ public:
 #if AP_NOTIFY_NEOPIXEL_ENABLED
         Notify_LED_NeoPixelRGB              = (1 << 18), // NeoPixel AdaFruit 4544 Worldsemi WS2811
 #endif
+#if HAL_WITH_IO_MCU && AP_IOMCU_PROFILED_SUPPORT_ENABLED
+        Notify_LED_ProfiLED_IOMCU           = (1 << 19), // ProfiLED IOMCU
+#endif
         Notify_LED_MAX
     };
 
-    enum Notify_Buzz_Type {
-        Notify_Buzz_None                    = 0,
-        Notify_Buzz_Builtin                 = (1 << 0), // Built in default Alarm Out
-        Notify_Buzz_DShot                   = (1 << 1), // DShot Alarm
-        Notify_Buzz_UAVCAN                  = (1 << 2), // UAVCAN Alarm
+    enum class BuzzerType : uint8_t {
+        NONE                    = 0,
+        BUILTIN                 = (1 << 0), // Built in default Alarm Out
+        DSHOT                   = (1 << 1), // DShot Alarm
+        UAVCAN                  = (1 << 2), // UAVCAN Alarm
     };
 
     /// notify_flags_type - bitmask of notification flags
     struct notify_flags_and_values_type {
         bool initialising;        // true if initialising and the vehicle should not be moved
-        uint8_t gps_status;       // see the GPS_0 = no gps, 1 = no lock, 2 = 2d lock, 3 = 3d lock, 4 = dgps lock, 5 = rtk lock
+        AP_GPS_FixType gps_status; // GPS fix type
         uint8_t gps_num_sats;     // number of sats
         uint8_t flight_mode;      // flight mode
         bool armed;               // 0 = disarmed, 1 = armed
@@ -210,6 +214,12 @@ public:
     void send_text(const char *str);
     const char* get_text() const { return _send_text; }
     uint32_t get_text_updated_millis() const {return _send_text_updated_millis; }
+ 
+#if AP_EXTERNAL_BINDING_ENABLED
+    // send text to the display using scripting
+    void send_text_scripting(const char *str, uint8_t r);
+    void release_text_scripting(uint8_t r);
+#endif
 
     static const struct AP_Param::GroupInfo var_info[];
     int8_t get_buzz_pin() const  { return _buzzer_pin; }
@@ -235,11 +245,11 @@ private:
     // parameters
     AP_Int8 _rgb_led_brightness;
     AP_Int8 _rgb_led_override;
-    AP_Int8 _buzzer_type;
+    AP_UInt8 _buzzer_type;
     AP_Int8 _display_type;
     AP_Int8 _oreo_theme;
     AP_Int8 _buzzer_pin;
-    AP_Int32 _led_type;
+    AP_UInt32 _led_type;
     AP_Int8 _buzzer_level;
     AP_Int8 _buzzer_volume;
     AP_Int8 _led_len;

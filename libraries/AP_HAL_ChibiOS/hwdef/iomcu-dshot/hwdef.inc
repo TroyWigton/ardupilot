@@ -16,7 +16,7 @@ undef AP_HAL_SHARED_DMA_ENABLED
 define STM32_TIM_TIM2_UP_DMA_STREAM STM32_DMA_STREAM_ID(1, 2)
 define STM32_TIM_TIM2_UP_DMA_CHAN 1
 
-# TIM4_UP (PWM 3/4) cannot be used with sharing as channels used by high speed USART2 RX/TX
+# TIM4_UP (PWM 3/4) cannot be used without sharing as channels used by high speed USART2 RX/TX
 define AP_HAL_SHARED_DMA_ENABLED 1
 define STM32_TIM_TIM4_UP_DMA_STREAM STM32_DMA_STREAM_ID(1, 7)
 define STM32_TIM_TIM4_UP_DMA_CHAN 1
@@ -26,7 +26,6 @@ define SHARED_DMA_MASK (1U<<STM32_TIM_TIM4_UP_DMA_STREAM)
 define STM32_TIM_TIM3_UP_DMA_STREAM STM32_DMA_STREAM_ID(1, 3)
 define STM32_TIM_TIM3_UP_DMA_CHAN 1
 
-define NO_FASTBOOT
 define HAL_WITH_DSP FALSE
 define HAL_DSHOT_ENABLED TRUE
 define HAL_SERIALLED_ENABLED FALSE
@@ -35,7 +34,6 @@ define HAL_SERIALLED_ENABLED FALSE
 STM32_ST_USE_TIMER 15
 define CH_CFG_ST_RESOLUTION 16
 define CH_CFG_ST_TIMEDELTA 2
-define CH_CFG_ST_FREQUENCY 1000000
 
 # ChibiOS already correctly sets stack sizes and considers 64 extra as conservative
 define PORT_INT_REQUIRED_STACK 64

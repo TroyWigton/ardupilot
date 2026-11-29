@@ -2,10 +2,11 @@
 
 #if AP_CAMERA_ENABLED
 
+#include <GCS_MAVLink/GCS.h>
 #include <AP_Math/AP_Math.h>
 #include <AP_HAL/AP_HAL.h>
 #include <SRV_Channel/SRV_Channel.h>
-#include <AP_GPS/AP_GPS.h>
+#include <AP_Vehicle/AP_Vehicle.h>
 #include "AP_Camera_Backend.h"
 #include "AP_Camera_Servo.h"
 #include "AP_Camera_Relay.h"
@@ -14,6 +15,7 @@
 #include "AP_Camera_MAVLink.h"
 #include "AP_Camera_MAVLinkCamV2.h"
 #include "AP_Camera_Scripting.h"
+#include "AP_RunCam.h"
 
 const AP_Param::GroupInfo AP_Camera::var_info[] = {
 
@@ -41,9 +43,23 @@ const AP_Param::GroupInfo AP_Camera::var_info[] = {
     // @Path: AP_Camera_Params.cpp
     AP_SUBGROUPINFO(_params[1], "2", 13, AP_Camera, AP_Camera_Params),
 #endif
+#if AP_CAMERA_RUNCAM_ENABLED
+    // @Group: 1_RC_
+    // @Path: AP_RunCam.cpp
+    AP_SUBGROUPVARPTR(_backends[0], "1_RC_", 14, AP_Camera, _backend_var_info[0]),
 
+#if AP_CAMERA_MAX_INSTANCES > 1
+    // @Group: 2_RC_
+    // @Path: AP_RunCam.cpp
+    AP_SUBGROUPVARPTR(_backends[1], "2_RC_", 15, AP_Camera, _backend_var_info[1]),
+#endif
+#endif
     AP_GROUPEND
 };
+
+#if AP_CAMERA_RUNCAM_ENABLED
+const AP_Param::GroupInfo *AP_Camera::_backend_var_info[AP_CAMERA_MAX_INSTANCES];
+#endif
 
 extern const AP_HAL::HAL& hal;
 
@@ -52,17 +68,6 @@ AP_Camera::AP_Camera(uint32_t _log_camera_bit) :
 {
     AP_Param::setup_object_defaults(this, var_info);
     _singleton = this;
-}
-
-// set camera trigger distance in a mission
-void AP_Camera::set_trigger_distance(float distance_m)
-{
-    WITH_SEMAPHORE(_rsem);
-
-    if (primary == nullptr) {
-        return;
-    }
-    primary->set_trigger_distance(distance_m);
 }
 
 // momentary switch to change camera between picture and video modes
@@ -195,48 +200,62 @@ void AP_Camera::init()
 
     // perform any required parameter conversion
     convert_params();
+#if AP_CAMERA_RUNCAM_ENABLED && (AP_CAMERA_MAX_INSTANCES > 1)
+    convert_runcam_params();
+#endif // AP_CAMERA_RUNCAM_ENABLED && (AP_CAMERA_MAX_INSTANCES > 1)
 
     // create each instance
     for (uint8_t instance = 0; instance < AP_CAMERA_MAX_INSTANCES; instance++) {
         switch ((CameraType)_params[instance].type.get()) {
 #if AP_CAMERA_SERVO_ENABLED
         case CameraType::SERVO:
-            _backends[instance] = new AP_Camera_Servo(*this, _params[instance], instance);
+            _backends[instance] = NEW_NOTHROW AP_Camera_Servo(*this, _params[instance], instance);
             break;
 #endif
 #if AP_CAMERA_RELAY_ENABLED
         case CameraType::RELAY:
-            _backends[instance] = new AP_Camera_Relay(*this, _params[instance], instance);
+            _backends[instance] = NEW_NOTHROW AP_Camera_Relay(*this, _params[instance], instance);
             break;
 #endif
 #if AP_CAMERA_SOLOGIMBAL_ENABLED
         // check for GoPro in Solo camera
         case CameraType::SOLOGIMBAL:
-            _backends[instance] = new AP_Camera_SoloGimbal(*this, _params[instance], instance);
+            _backends[instance] = NEW_NOTHROW AP_Camera_SoloGimbal(*this, _params[instance], instance);
             break;
 #endif
 #if AP_CAMERA_MOUNT_ENABLED
         // check for Mount camera
         case CameraType::MOUNT:
-            _backends[instance] = new AP_Camera_Mount(*this, _params[instance], instance);
+            _backends[instance] = NEW_NOTHROW AP_Camera_Mount(*this, _params[instance], instance);
             break;
 #endif
 #if AP_CAMERA_MAVLINK_ENABLED
         // check for MAVLink enabled camera driver
         case CameraType::MAVLINK:
-            _backends[instance] = new AP_Camera_MAVLink(*this, _params[instance], instance);
+            _backends[instance] = NEW_NOTHROW AP_Camera_MAVLink(*this, _params[instance], instance);
             break;
 #endif
 #if AP_CAMERA_MAVLINKCAMV2_ENABLED
         // check for MAVLink Camv2 driver
         case CameraType::MAVLINK_CAMV2:
-            _backends[instance] = new AP_Camera_MAVLinkCamV2(*this, _params[instance], instance);
+            _backends[instance] = NEW_NOTHROW AP_Camera_MAVLinkCamV2(*this, _params[instance], instance);
             break;
 #endif
 #if AP_CAMERA_SCRIPTING_ENABLED
         // check for Scripting driver
         case CameraType::SCRIPTING:
-            _backends[instance] = new AP_Camera_Scripting(*this, _params[instance], instance);
+            _backends[instance] = NEW_NOTHROW AP_Camera_Scripting(*this, _params[instance], instance);
+            break;
+#endif
+#if AP_CAMERA_RUNCAM_ENABLED
+        // check for RunCam driver
+        case CameraType::RUNCAM:
+            if (_backends[instance] == nullptr) { // may have already been created by the conversion code
+                _backends[instance] = NEW_NOTHROW AP_RunCam(*this, _params[instance], instance, _runcam_instances);
+                _backend_var_info[instance] = AP_RunCam::var_info;
+                AP_Param::load_object_from_eeprom(_backends[instance], _backend_var_info[instance]);
+                _runcam_instances++;
+            }
             break;
 #endif
         case CameraType::NONE:
@@ -278,9 +297,215 @@ void AP_Camera::handle_message(mavlink_channel_t chan, const mavlink_message_t &
     }
 }
 
-// handle command_long mavlink messages
+#if HAL_MAVLINK_BINDINGS_ENABLED
+// a method which handles mavlink-style semantics for instance_id; if
+// instance_id is zero or matches backend instance ID code is run
+MAV_RESULT AP_Camera::handle_mav_DO_SET_CAM_TRIGG_DISTANCE(uint8_t instance_id, bool trigger, float dist_m)
+{
+    for (uint8_t i=0; i<AP_CAMERA_MAX_INSTANCES; i++) {
+        if (_backends[i] == nullptr) {
+            continue;
+        }
+        // honour packet instance number:
+        if (instance_id != 0 && i+1 != instance_id) {
+            continue;
+        }
+        _backends[i]->set_trigger_distance(dist_m);
+        if (trigger) {
+            _backends[i]->take_picture();
+        }
+    }
+
+    return MAV_RESULT_ACCEPTED;
+}
+
+MAV_RESULT AP_Camera::handle_mav_SET_CAMERA_ZOOM(uint8_t instance_id, CAMERA_ZOOM_TYPE mav_zoom_type, float zoom_value)
+{
+    ZoomType zoom_type;
+    switch (mav_zoom_type) {
+    case ZOOM_TYPE_CONTINUOUS:
+        zoom_type = ZoomType::RATE;
+        break;
+    case ZOOM_TYPE_RANGE:
+        zoom_type = ZoomType::PCT;
+        break;
+    default:
+        // invalid param1
+        return MAV_RESULT_DENIED;
+    }
+
+    MAV_RESULT result = MAV_RESULT_ACCEPTED;
+    for (uint8_t i=0; i<AP_CAMERA_MAX_INSTANCES; i++) {
+        if (_backends[i] == nullptr) {
+            continue;
+        }
+        // honour packet instance number:
+        if (instance_id != 0 && i+1 != instance_id) {
+            continue;
+        }
+        // all backends must succeed:
+        if (!_backends[i]->set_zoom(zoom_type, zoom_value)) {
+            result = MAV_RESULT_FAILED;
+        }
+    }
+
+    return result;
+}
+
+MAV_RESULT AP_Camera::handle_mav_SET_CAMERA_FOCUS(uint8_t instance_id, SET_FOCUS_TYPE mav_focus_type, float focus_value)
+{
+    // note: focus_value can be modified before it is used
+
+    FocusType focus_type;
+    switch (mav_focus_type) {
+    case FOCUS_TYPE_AUTO:
+    case FOCUS_TYPE_AUTO_SINGLE:
+    case FOCUS_TYPE_AUTO_CONTINUOUS:
+        // accept any of the auto focus types
+        focus_type = FocusType::AUTO;
+        focus_value = 0;
+        break;
+    case FOCUS_TYPE_CONTINUOUS:
+        // accept continuous manual focus
+        focus_type = FocusType::RATE;
+        break;
+    case FOCUS_TYPE_RANGE:
+        // accept focus as percentage
+        focus_type = FocusType::PCT;
+        break;
+    case SET_FOCUS_TYPE_ENUM_END:
+    case FOCUS_TYPE_STEP:
+    case FOCUS_TYPE_METERS:
+    default:  // mav_focus_type comes off the wire so could be anything
+        // unsupported focus (bad parameter)
+        return MAV_RESULT_DENIED;
+    }
+
+    MAV_RESULT result = MAV_RESULT_ACCEPTED;
+    for (uint8_t i=0; i<AP_CAMERA_MAX_INSTANCES; i++) {
+        if (_backends[i] == nullptr) {
+            continue;
+        }
+        // honour packet instance number:
+        if (instance_id != 0 && i+1 != instance_id) {
+            continue;
+        }
+        // all backends must succeed.  If any fail we pass back the
+        // result from the last camera that failed.
+        const SetFocusResult backend_result = _backends[i]->set_focus(focus_type, focus_value);
+        if (backend_result != SetFocusResult::ACCEPTED) {
+            // for now FocusResult can just be cast into MAV_RESULT:
+            result = (MAV_RESULT)backend_result;
+        }
+    }
+
+    return result;
+}
+
+/*
+  get a camera id from a command_int, note that this doesn't resolve
+  to a uint8_t, that is done in resolve_camera_id()
+ */
+float AP_Camera::command_camera_id(const mavlink_command_int_t &packet)
+{
+    switch (packet.command) {
+    case MAV_CMD_IMAGE_START_CAPTURE:
+    case MAV_CMD_IMAGE_STOP_CAPTURE:
+    case MAV_CMD_SET_CAMERA_SOURCE:
+        return packet.param1;
+    case MAV_CMD_CAMERA_STOP_TRACKING:
+        return isnan(packet.param1) ? 0 : packet.param1;
+    case MAV_CMD_SET_CAMERA_ZOOM:
+    case MAV_CMD_SET_CAMERA_FOCUS:
+        return isnan(packet.param3) ? 0 : packet.param3;
+    case MAV_CMD_DO_SET_CAM_TRIGG_DIST:
+    case MAV_CMD_CAMERA_TRACK_POINT:
+        return isnan(packet.param4) ? 0 : packet.param4;
+    case MAV_CMD_CAMERA_TRACK_RECTANGLE:
+        return packet.x;
+    case MAV_CMD_VIDEO_START_CAPTURE:
+        // legacy behaviour when param3 is 0 or nan treats the stream id as a camera id, assuming
+        // each camera has only one stream
+        return isnan(packet.param3) || is_zero(packet.param3) ? packet.param1 : packet.param3;
+    case MAV_CMD_VIDEO_STOP_CAPTURE:
+        // legacy behaviour when param2 is 0 or nan treats the stream id as a camera id, assuming
+        // each camera has only one stream
+        return isnan(packet.param2) || is_zero(packet.param2) ? packet.param1 : packet.param2;
+    default:
+        return 0;
+    }
+}
+
+/*
+  get a camera id from a command_long, note that this doesn't resolve
+  to a uint8_t, that is done in resolve_camera_id()
+ */
+float AP_Camera::command_camera_id(const mavlink_command_long_t &packet)
+{
+    if (packet.command == MAV_CMD_CAMERA_TRACK_RECTANGLE) {
+        return isnan(packet.param5) ? 0 : packet.param5;
+    }
+    mavlink_command_int_t command {};
+    command.command = packet.command;
+    command.param1 = packet.param1;
+    command.param2 = packet.param2;
+    command.param3 = packet.param3;
+    command.param4 = packet.param4;
+    return command_camera_id(command);
+}
+
+uint8_t AP_Camera::get_camera_device_id(float camera_id) const
+{
+    uint8_t instance_id;
+    if (!resolve_camera_id(camera_id, instance_id) || instance_id == 0) {
+        return 0;
+    }
+#if AP_CAMERA_MAVLINKCAMV2_ENABLED
+    if (CameraType(_params[instance_id - 1].type.get()) == CameraType::MAVLINK_CAMV2) {
+        return 0;
+    }
+#endif  // AP_CAMERA_MAVLINKCAMV2_ENABLED
+    return instance_id;
+}
+
+bool AP_Camera::resolve_camera_id(float camera_id, uint8_t &instance_id) const
+{
+    if (!isfinite(camera_id) || camera_id < 0 || camera_id > 255 || camera_id > floorf(camera_id)) {
+        return false;
+    }
+    const uint8_t id = uint8_t(camera_id);
+    if (id == 0) {
+        instance_id = 0;
+        return true;
+    }
+    if (id <= AP_CAMERA_MAX_ATTACHED_DEVICE_ID) {
+        instance_id = id;
+        return get_instance(id - 1) != nullptr;
+    }
+    instance_id = 0;
+#if AP_CAMERA_MAVLINKCAMV2_ENABLED
+    for (uint8_t i = 0; i < AP_CAMERA_MAX_INSTANCES; i++) {
+        if (_backends[i] == nullptr || CameraType(_params[i].type.get()) != CameraType::MAVLINK_CAMV2) {
+            continue;
+        }
+        if (_params[i].mavlink_compid(i) == id) {
+            if (instance_id != 0) {
+                return false;
+            }
+            instance_id = i + 1;
+        }
+    }
+#endif  // AP_CAMERA_MAVLINKCAMV2_ENABLED
+    return instance_id != 0;
+}
+
+// handle command_int mavlink messages
 MAV_RESULT AP_Camera::handle_command(const mavlink_command_int_t &packet)
 {
+    uint8_t instance_id;
+    if (!resolve_camera_id(command_camera_id(packet), instance_id)) {
+        return MAV_RESULT_DENIED;
+    }
     switch (packet.command) {
     case MAV_CMD_DO_DIGICAM_CONFIGURE:
         configure(packet.param1, packet.param2, packet.param3, packet.param4, packet.x, packet.y, packet.z);
@@ -289,99 +514,99 @@ MAV_RESULT AP_Camera::handle_command(const mavlink_command_int_t &packet)
         control(packet.param1, packet.param2, packet.param3, packet.param4, packet.x, packet.y);
         return MAV_RESULT_ACCEPTED;
     case MAV_CMD_DO_SET_CAM_TRIGG_DIST:
-        set_trigger_distance(packet.param1);
-        if (is_equal(packet.param3, 1.0f)) {
-            take_picture();
-        }
-        return MAV_RESULT_ACCEPTED;
+        return handle_mav_DO_SET_CAM_TRIGG_DISTANCE(
+            instance_id,                    // instance
+            is_equal(packet.param3, 1.0f),  // trigger
+            packet.param1                   // distance
+        );
     case MAV_CMD_SET_CAMERA_ZOOM:
-        if (is_equal(packet.param1, (float)ZOOM_TYPE_CONTINUOUS) &&
-            set_zoom(ZoomType::RATE, packet.param2)) {
-            return MAV_RESULT_ACCEPTED;
-        }
-        if (is_equal(packet.param1, (float)ZOOM_TYPE_RANGE) &&
-            set_zoom(ZoomType::PCT, packet.param2)) {
-            return MAV_RESULT_ACCEPTED;
-        }
-        return MAV_RESULT_UNSUPPORTED;
+        return handle_mav_SET_CAMERA_ZOOM(
+            instance_id,                     // instance
+            CAMERA_ZOOM_TYPE(packet.param1), // zoom type
+            packet.param2                    // zoom level
+        );
     case MAV_CMD_SET_CAMERA_FOCUS:
-        // accept any of the auto focus types
-        switch ((SET_FOCUS_TYPE)packet.param1) {
-        case FOCUS_TYPE_AUTO:
-        case FOCUS_TYPE_AUTO_SINGLE:
-        case FOCUS_TYPE_AUTO_CONTINUOUS:
-            return (MAV_RESULT)set_focus(FocusType::AUTO, 0);
-        case FOCUS_TYPE_CONTINUOUS:
-        // accept continuous manual focus
-            return (MAV_RESULT)set_focus(FocusType::RATE, packet.param2);
-        // accept focus as percentage
-        case FOCUS_TYPE_RANGE:
-            return (MAV_RESULT)set_focus(FocusType::PCT, packet.param2);
-        case SET_FOCUS_TYPE_ENUM_END:
-        case FOCUS_TYPE_STEP:
-        case FOCUS_TYPE_METERS:
-            // unsupported focus (bad parameter)
-            break;
+        return handle_mav_SET_CAMERA_FOCUS(
+            instance_id,                     // instance
+            SET_FOCUS_TYPE(packet.param1),   // focus type
+            packet.param2                    // focus value
+        );
+
+#if AP_CAMERA_SET_CAMERA_SOURCE_ENABLED
+    case MAV_CMD_SET_CAMERA_SOURCE:
+        if (instance_id == 0) {
+            // set camera source for all backends
+            bool accepted = false;
+            for (uint8_t i = 0; i < ARRAY_SIZE(_backends); i++) {
+                if (_backends[i] != nullptr) {
+                    accepted |= set_camera_source(i, (AP_Camera::CameraSource)packet.param2, (AP_Camera::CameraSource)packet.param3);
+                }
+            }
+            return accepted ? MAV_RESULT_ACCEPTED : MAV_RESULT_DENIED;
+        }
+        if (set_camera_source(instance_id-1, (AP_Camera::CameraSource)packet.param2, (AP_Camera::CameraSource)packet.param3)) {
+            return MAV_RESULT_ACCEPTED;
         }
         return MAV_RESULT_DENIED;
+#endif
+
     case MAV_CMD_IMAGE_START_CAPTURE:
         // param1 : camera id
         // param2 : interval (in seconds)
         // param3 : total num images
-        // sanity check instance
-        if (is_negative(packet.param1)) {
-            return MAV_RESULT_UNSUPPORTED;
-        }
         // check if this is a single picture request (e.g. total images is 1 or interval and total images are zero)
         if (is_equal(packet.param3, 1.0f) ||
             (is_zero(packet.param2) && is_zero(packet.param3))) {
-            if (is_zero(packet.param1)) {
+            if (instance_id == 0) {
                 // take pictures for every backend
                 return take_picture() ? MAV_RESULT_ACCEPTED : MAV_RESULT_FAILED;
             }
             // take picture for specified instance
-            return take_picture(packet.param1-1) ? MAV_RESULT_ACCEPTED : MAV_RESULT_FAILED;
+            return take_picture(instance_id-1) ? MAV_RESULT_ACCEPTED : MAV_RESULT_FAILED;
+        } else if (is_zero(packet.param2)) {
+            // multiple pictures need an interval
+            return MAV_RESULT_DENIED;
         } else if (is_zero(packet.param3)) {
             // multiple picture request, take pictures forever
-            if (is_zero(packet.param1)) {
+            if (instance_id == 0) {
                 // take pictures for every backend
                 return take_multiple_pictures(packet.param2*1000, -1) ? MAV_RESULT_ACCEPTED : MAV_RESULT_FAILED;
             }
-            return take_multiple_pictures(packet.param1-1, packet.param2*1000, -1) ? MAV_RESULT_ACCEPTED : MAV_RESULT_FAILED;
+            return take_multiple_pictures(instance_id-1, packet.param2*1000, -1) ? MAV_RESULT_ACCEPTED : MAV_RESULT_FAILED;
         } else {
             // take multiple pictures equal to the number specified in param3
-            if (is_zero(packet.param1)) {
+            if (instance_id == 0) {
                 // take pictures for every backend
                 return take_multiple_pictures(packet.param2*1000, packet.param3) ? MAV_RESULT_ACCEPTED : MAV_RESULT_FAILED;
             }
-            return take_multiple_pictures(packet.param1-1, packet.param2*1000, packet.param3) ? MAV_RESULT_ACCEPTED : MAV_RESULT_FAILED;
+            return take_multiple_pictures(instance_id-1, packet.param2*1000, packet.param3) ? MAV_RESULT_ACCEPTED : MAV_RESULT_FAILED;
         }
     case MAV_CMD_IMAGE_STOP_CAPTURE:
         // param1 : camera id
-        if (is_negative(packet.param1)) {
-            return MAV_RESULT_UNSUPPORTED;
-        }
-        if (is_zero(packet.param1)) {
+        if (instance_id == 0) {
             // stop capture for every backend
             stop_capture();
             return MAV_RESULT_ACCEPTED;
         }
-        if (stop_capture(packet.param1-1)) {
+        if (stop_capture(instance_id-1)) {
             return MAV_RESULT_ACCEPTED;
         }
         return MAV_RESULT_UNSUPPORTED;
     case MAV_CMD_CAMERA_TRACK_POINT:
-        if (set_tracking(TrackingType::TRK_POINT, Vector2f{packet.param1, packet.param2}, Vector2f{})) {
+        if (instance_id == 0 ? set_tracking(TrackingType::TRK_POINT, Vector2f{packet.param1, packet.param2}, Vector2f{}) :
+            set_tracking(instance_id - 1, TrackingType::TRK_POINT, Vector2f{packet.param1, packet.param2}, Vector2f{})) {
             return MAV_RESULT_ACCEPTED;
         }
         return MAV_RESULT_UNSUPPORTED;
     case MAV_CMD_CAMERA_TRACK_RECTANGLE:
-        if (set_tracking(TrackingType::TRK_RECTANGLE, Vector2f{packet.param1, packet.param2}, Vector2f{packet.param3, packet.param4})) {
+        if (instance_id == 0 ? set_tracking(TrackingType::TRK_RECTANGLE, Vector2f{packet.param1, packet.param2}, Vector2f{packet.param3, packet.param4}) :
+            set_tracking(instance_id - 1, TrackingType::TRK_RECTANGLE, Vector2f{packet.param1, packet.param2}, Vector2f{packet.param3, packet.param4})) {
             return MAV_RESULT_ACCEPTED;
         }
         return MAV_RESULT_UNSUPPORTED;
     case MAV_CMD_CAMERA_STOP_TRACKING:
-        if (set_tracking(TrackingType::TRK_NONE, Vector2f{}, Vector2f{})) {
+        if (instance_id == 0 ? set_tracking(TrackingType::TRK_NONE, Vector2f{}, Vector2f{}) :
+            set_tracking(instance_id - 1, TrackingType::TRK_NONE, Vector2f{}, Vector2f{})) {
             return MAV_RESULT_ACCEPTED;
         }
         return MAV_RESULT_UNSUPPORTED;
@@ -390,13 +615,23 @@ MAV_RESULT AP_Camera::handle_command(const mavlink_command_int_t &packet)
     {
         bool success = false;
         const bool start_recording = (packet.command == MAV_CMD_VIDEO_START_CAPTURE);
-        const uint8_t stream_id = packet.param1;  // Stream ID
-        if (stream_id == 0) {
-            // stream id of 0 interpreted as primary camera
+        const float selector = start_recording ? packet.param3 : packet.param2;
+        const bool explicit_camera = !isnan(selector) && !is_zero(selector);
+        if (explicit_camera) {
+            // With the new camera selector, param1 really is a stream ID.
+            if (!isfinite(packet.param1) || packet.param1 < 0 || packet.param1 > 255 ||
+                packet.param1 > floorf(packet.param1) ||
+                (start_recording && (!isfinite(packet.param2) || packet.param2 < 0))) {
+                return MAV_RESULT_DENIED;
+            }
+            auto *backend = get_instance(instance_id - 1);
+            success = backend != nullptr && backend->record_video_stream(start_recording, uint8_t(packet.param1),
+                                                                         start_recording ? packet.param2 : 0);
+        } else if (instance_id == 0) {
+            // Legacy stream selector zero means the primary camera.
             success = record_video(start_recording);
         } else {
-            // convert stream id to instance id
-            success = record_video(stream_id - 1, start_recording);
+            success = record_video(instance_id - 1, start_recording);
         }
         if (success) {
             return MAV_RESULT_ACCEPTED;
@@ -407,6 +642,61 @@ MAV_RESULT AP_Camera::handle_command(const mavlink_command_int_t &packet)
     default:
         return MAV_RESULT_UNSUPPORTED;
     }
+}
+#endif  // HAL_MAVLINK_BINDINGS_ENABLED
+
+// send a mavlink message; returns false if there was not space to
+// send the message, true otherwise
+bool AP_Camera::send_mavlink_message(GCS_MAVLINK &link, const enum ap_message msg_id)
+{
+    const auto chan = link.get_chan();
+
+    switch (msg_id) {
+    case MSG_CAMERA_FEEDBACK:
+        CHECK_PAYLOAD_SIZE2(CAMERA_FEEDBACK);
+        send_feedback(chan);
+        break;
+    case MSG_CAMERA_INFORMATION:
+        CHECK_PAYLOAD_SIZE2(CAMERA_INFORMATION);
+        if (_camera_information_send_instance >= 0) {
+            const int16_t instance = _camera_information_send_instance;
+            _camera_information_send_instance = -1;
+            send_camera_information((uint8_t)instance, chan);
+        } else {
+            send_camera_information(chan);
+        }
+        break;
+    case MSG_CAMERA_SETTINGS:
+        CHECK_PAYLOAD_SIZE2(CAMERA_SETTINGS);
+        send_camera_settings(chan);
+        break;
+#if AP_CAMERA_SEND_FOV_STATUS_ENABLED
+    case MSG_CAMERA_FOV_STATUS:
+        CHECK_PAYLOAD_SIZE2(CAMERA_FOV_STATUS);
+        send_camera_fov_status(chan);
+        break;
+#endif
+    case MSG_CAMERA_CAPTURE_STATUS:
+        CHECK_PAYLOAD_SIZE2(CAMERA_CAPTURE_STATUS);
+        send_camera_capture_status(chan);
+        break;
+#if AP_CAMERA_SEND_THERMAL_RANGE_ENABLED
+    case MSG_CAMERA_THERMAL_RANGE:
+        CHECK_PAYLOAD_SIZE2(CAMERA_THERMAL_RANGE);
+        send_camera_thermal_range(chan);
+        break;
+#endif
+#if AP_MAVLINK_MSG_VIDEO_STREAM_INFORMATION_ENABLED
+    case MSG_VIDEO_STREAM_INFORMATION:
+        return send_video_stream_information(chan);
+#endif // AP_MAVLINK_MSG_VIDEO_STREAM_INFORMATION_ENABLED
+
+    default:
+        // should not reach this; should only be called for specific IDs
+        break;
+    }
+
+    return true;
 }
 
 // set camera trigger distance in a mission
@@ -513,6 +803,40 @@ void AP_Camera::send_camera_information(mavlink_channel_t chan)
     }
 }
 
+// send camera information for a specific instance to GCS
+void AP_Camera::send_camera_information(uint8_t instance, mavlink_channel_t chan)
+{
+    WITH_SEMAPHORE(_rsem);
+
+    auto *backend = get_instance(instance);
+    if (backend == nullptr) {
+        return;
+    }
+    backend->send_camera_information(chan);
+}
+
+#if AP_MAVLINK_MSG_VIDEO_STREAM_INFORMATION_ENABLED
+// send video stream information message to GCS
+bool AP_Camera::send_video_stream_information(mavlink_channel_t chan)
+{
+    WITH_SEMAPHORE(_rsem);
+
+    // Resume at the unsent stream on this link when the scheduler retries.
+    auto &pending = _video_stream_send[chan];
+    for (; pending.instance < AP_CAMERA_MAX_INSTANCES; pending.instance++) {
+        if (_backends[pending.instance] == nullptr) {
+            continue;
+        }
+        if (!_backends[pending.instance]->send_video_stream_information(chan, pending.stream)) {
+            return false;
+        }
+        pending.stream = 0;
+    }
+    pending.instance = 0;
+    return true;
+}
+#endif // AP_MAVLINK_MSG_VIDEO_STREAM_INFORMATION_ENABLED
+
 // send camera settings message to GCS
 void AP_Camera::send_camera_settings(mavlink_channel_t chan)
 {
@@ -553,6 +877,21 @@ void AP_Camera::send_camera_capture_status(mavlink_channel_t chan)
         }
     }
 }
+
+#if AP_CAMERA_SEND_THERMAL_RANGE_ENABLED
+// send camera thermal range message to GCS
+void AP_Camera::send_camera_thermal_range(mavlink_channel_t chan)
+{
+    WITH_SEMAPHORE(_rsem);
+
+    // call each instance
+    for (uint8_t instance = 0; instance < AP_CAMERA_MAX_INSTANCES; instance++) {
+        if (_backends[instance] != nullptr) {
+            _backends[instance]->send_camera_thermal_range(chan);
+        }
+    }
+}
+#endif
 
 /*
   update; triggers by distance moved and camera trigger
@@ -666,6 +1005,7 @@ bool AP_Camera::set_tracking(uint8_t instance, TrackingType tracking_type, const
     return backend->set_tracking(tracking_type, p1, p2);
 }
 
+#if AP_CAMERA_SET_CAMERA_SOURCE_ENABLED
 // set camera lens as a value from 0 to 5
 bool AP_Camera::set_lens(uint8_t lens)
 {
@@ -690,6 +1030,21 @@ bool AP_Camera::set_lens(uint8_t instance, uint8_t lens)
     return backend->set_lens(lens);
 }
 
+// set_camera_source is functionally the same as set_lens except primary and secondary lenses are specified by type
+bool AP_Camera::set_camera_source(uint8_t instance, CameraSource primary_source, CameraSource secondary_source)
+{
+    WITH_SEMAPHORE(_rsem);
+
+    auto *backend = get_instance(instance);
+    if (backend == nullptr) {
+        return false;
+    }
+
+    // call instance
+    return backend->set_camera_source(primary_source, secondary_source);
+}
+#endif // AP_CAMERA_SET_CAMERA_SOURCE_ENABLED
+
 #if AP_CAMERA_SCRIPTING_ENABLED
 // accessor to allow scripting backend to retrieve state
 // returns true on success and cam_state is filled in
@@ -703,7 +1058,69 @@ bool AP_Camera::get_state(uint8_t instance, camera_state_t& cam_state)
     }
     return backend->get_state(cam_state);
 }
+
+// change camera settings not normally used by autopilot
+bool AP_Camera::change_setting(uint8_t instance, CameraSetting setting, float value)
+{
+    WITH_SEMAPHORE(_rsem);
+
+    auto *backend = get_instance(instance);
+    if (backend == nullptr) {
+        return false;
+    }
+    return backend->change_setting(setting, value);
+}
+
 #endif // #if AP_CAMERA_SCRIPTING_ENABLED
+
+
+#if AP_CAMERA_INFO_FROM_SCRIPT_ENABLED
+void AP_Camera::set_camera_information(mavlink_camera_information_t camera_info)
+{
+    WITH_SEMAPHORE(_rsem);
+
+    if (primary == nullptr) {
+        return;
+    }
+    return primary->set_camera_information(camera_info);
+}
+
+void AP_Camera::set_camera_information(uint8_t instance, mavlink_camera_information_t camera_info)
+{
+    WITH_SEMAPHORE(_rsem);
+
+    auto *backend = get_instance(instance);
+    if (backend == nullptr) {
+        return;
+    }
+
+    // call instance
+    backend->set_camera_information(camera_info);
+}
+
+void AP_Camera::set_stream_information(mavlink_video_stream_information_t stream_info)
+{
+    WITH_SEMAPHORE(_rsem);
+
+    if (primary == nullptr) {
+        return;
+    }
+    return primary->set_stream_information(stream_info);
+}
+
+void AP_Camera::set_stream_information(uint8_t instance, mavlink_video_stream_information_t stream_info)
+{
+    WITH_SEMAPHORE(_rsem);
+
+    auto *backend = get_instance(instance);
+    if (backend == nullptr) {
+        return;
+    }
+
+    // call instance
+    backend->set_stream_information(stream_info);
+}
+#endif // AP_CAMERA_INFO_FROM_SCRIPT_ENABLED
 
 // return backend for instance number
 AP_Camera_Backend *AP_Camera::get_instance(uint8_t instance) const
@@ -714,6 +1131,52 @@ AP_Camera_Backend *AP_Camera::get_instance(uint8_t instance) const
     return _backends[instance];
 }
 
+#if AP_CAMERA_RUNCAM_ENABLED && (AP_CAMERA_MAX_INSTANCES > 1)
+// Convert to runcam specific backend
+void AP_Camera::convert_runcam_params()
+{
+    // exit immediately if CAM2_TYPE has already been configured
+    if (_params[1].type.configured()) {
+        return;
+    }
+
+    // PARAMETER_CONVERSION - Added: Dec-2024 for ArduPilot-4.7
+
+    // Since slot 1 is essentially used by the trigger type, we will use slot 2 for runcam
+    int8_t rc_type = 0;
+    // find vehicle's top level key
+    uint16_t k_param_vehicle_key;
+    if (!AP_Param::find_top_level_key_by_pointer(AP::vehicle(), k_param_vehicle_key)) {
+        return;
+    }
+
+    // RunCam protocol configured so set cam type to RunCam
+    bool rc_protocol_configured = false;
+    AP_SerialManager *serial_manager = AP_SerialManager::get_singleton();
+    if (serial_manager && serial_manager->find_serial(AP_SerialManager::SerialProtocol_RunCam, 0)) {
+        rc_protocol_configured = true;
+    }
+
+    const AP_Param::ConversionInfo rc_type_info = {
+        k_param_vehicle_key, AP_GROUP_ELEM_IDX(1, 1), AP_PARAM_INT8, "CAM_RC_TYPE"
+    };
+    AP_Int8 rc_type_old;
+    const bool found_rc_type = AP_Param::find_old_parameter(&rc_type_info, &rc_type_old);
+
+    if (rc_protocol_configured || (found_rc_type && rc_type_old.get() > 0)) {
+        rc_type = int8_t(CameraType::RUNCAM);
+        _backends[1] = NEW_NOTHROW AP_RunCam(*this, _params[1], 1, _runcam_instances);
+        _backend_var_info[1] = AP_RunCam::var_info;
+        AP_Param::convert_class(k_param_vehicle_key, &_backends[1], _backend_var_info[1], 1, false);
+        AP_Param::invalidate_count();
+        _runcam_instances++;
+    }
+
+    _params[1].type.set_and_save(rc_type);
+
+}
+#endif // AP_CAMERA_RUNCAM_ENABLED && (AP_CAMERA_MAX_INSTANCES > 1)
+
 // perform any required parameter conversion
 void AP_Camera::convert_params()
 {
@@ -722,7 +1185,7 @@ void AP_Camera::convert_params()
         return;
     }
 
-    // PARAMETER_CONVERSION - Added: Feb-2023 ahead of 4.4 release
+    // PARAMETER_CONVERSION - Added: Feb-2023 for ArduPilot-4.4
 
     // convert CAM_TRIGG_TYPE to CAM1_TYPE
     int8_t cam_trigg_type = 0;
@@ -757,19 +1220,38 @@ void AP_Camera::convert_params()
     }
 
     // table parameters to convert without scaling
-    static const AP_Param::ConversionInfo camera_param_conversion_info[] {
-        { k_param_camera_key, 2, AP_PARAM_INT16, "CAM1_SERVO_ON" },
-        { k_param_camera_key, 3, AP_PARAM_INT16, "CAM1_SERVO_OFF" },
-        { k_param_camera_key, 4, AP_PARAM_FLOAT, "CAM1_TRIGG_DIST" },
-        { k_param_camera_key, 5, AP_PARAM_INT8, "CAM1_RELAY_ON" },
-        { k_param_camera_key, 8, AP_PARAM_INT8, "CAM1_FEEDBAK_PIN" },
-        { k_param_camera_key, 9, AP_PARAM_INT8, "CAM1_FEEDBAK_POL" },
+    static const AP_Param::ConversionInfoNoKey camera_param_conversion_info[] {
+        { 2, AP_PARAM_INT16, "CAM1_SERVO_ON" },
+        { 3, AP_PARAM_INT16, "CAM1_SERVO_OFF" },
+        { 4, AP_PARAM_FLOAT, "CAM1_TRIGG_DIST" },
+        { 5, AP_PARAM_INT8, "CAM1_RELAY_ON" },
+        { 8, AP_PARAM_INT8, "CAM1_FEEDBAK_PIN" },
+        { 9, AP_PARAM_INT8, "CAM1_FEEDBAK_POL" },
     };
-    uint8_t table_size = ARRAY_SIZE(camera_param_conversion_info);
-    for (uint8_t i=0; i<table_size; i++) {
-        AP_Param::convert_old_parameter(&camera_param_conversion_info[i], 1.0f);
-    }
+    AP_Param::convert_old_parameters(k_param_camera_key, camera_param_conversion_info, ARRAY_SIZE(camera_param_conversion_info));
 }
+
+#if AP_RELAY_ENABLED
+// Return true and the relay index if relay camera backend is selected, used for conversion to relay functions
+bool AP_Camera::get_legacy_relay_index(int8_t &index) const
+{
+    // PARAMETER_CONVERSION - Added: Dec-2023
+
+    // Note that this assumes that the camera param conversion has already been done
+    // Copter, Plane, Sub and Rover all have both relay and camera and all init relay first
+    // This will only be a issue if the relay and camera conversion were done at once, if the user skipped 4.4
+    for (uint8_t i = 0; i < AP_CAMERA_MAX_INSTANCES; i++) {
+#if AP_CAMERA_RELAY_ENABLED
+        if ((CameraType)_params[i].type.get() == CameraType::RELAY) {
+            // Camera was hard coded to relay 0
+            index = 0;
+            return true;
+        }
+#endif
+    }
+    return false;
+}
+#endif
 
 // singleton instance
 AP_Camera *AP_Camera::_singleton;

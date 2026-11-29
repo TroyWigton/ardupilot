@@ -66,7 +66,7 @@ void AP_Gripper_EPM::grab()
         SRV_Channels::set_output_pwm(SRV_Channel::k_gripper, config.grab_pwm);
     }
     GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Gripper load grabbing");
-    AP::logger().Write_Event(LogEvent::GRIPPER_GRAB);
+    LOGGER_WRITE_EVENT(LogEvent::GRIPPER_GRAB);
 }
 
 // release - move epm pwm output to the release position
@@ -90,7 +90,7 @@ void AP_Gripper_EPM::release()
         SRV_Channels::set_output_pwm(SRV_Channel::k_gripper, config.release_pwm);
     }
     GCS_SEND_TEXT(MAV_SEVERITY_INFO, "Gripper load releasing");
-    AP::logger().Write_Event(LogEvent::GRIPPER_RELEASE);
+    LOGGER_WRITE_EVENT(LogEvent::GRIPPER_RELEASE);
 }
 
 // neutral - return the epm pwm output to the neutral position
@@ -137,8 +137,8 @@ UAVCANCommand AP_Gripper_EPM::make_uavcan_command(uint16_t command) const
 bool AP_Gripper_EPM::released() const
 {
     // we assume instanteous releasing ATM:
-    return (config.state == AP_Gripper::STATE_GRABBED ||
-            config.state == AP_Gripper::STATE_GRABBING);
+    return (config.state == AP_Gripper::STATE_RELEASED ||
+            config.state == AP_Gripper::STATE_RELEASING);
 }
 
 bool AP_Gripper_EPM::grabbed() const

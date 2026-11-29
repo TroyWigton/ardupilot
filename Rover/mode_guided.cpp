@@ -51,9 +51,9 @@ void ModeGuided::update()
 
         case SubMode::HeadingAndSpeed:
         {
-            // stop vehicle if target not updated within 3 seconds
-            if (have_attitude_target && (millis() - _des_att_time_ms) > 3000) {
-                gcs().send_text(MAV_SEVERITY_WARNING, "target not received last 3secs, stopping");
+            // stop vehicle if target not updated within GUID_TIMEOUT seconds
+            if (have_attitude_target && (millis() - _des_att_time_ms) > get_timeout_ms()) {
+                GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "target not received last %.1f secs, stopping", get_timeout_ms()/1000.0f);
                 have_attitude_target = false;
             }
             if (have_attitude_target) {
@@ -75,14 +75,14 @@ void ModeGuided::update()
 
         case SubMode::TurnRateAndSpeed:
         {
-            // stop vehicle if target not updated within 3 seconds
-            if (have_attitude_target && (millis() - _des_att_time_ms) > 3000) {
-                gcs().send_text(MAV_SEVERITY_WARNING, "target not received last 3secs, stopping");
+            // stop vehicle if target not updated within GUID_TIMEOUT seconds
+            if (have_attitude_target && (millis() - _des_att_time_ms) > get_timeout_ms()) {
+                GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "target not received last %.1f secs, stopping", get_timeout_ms()/1000.0f);
                 have_attitude_target = false;
             }
             if (have_attitude_target) {
                 // run steering and throttle controllers
-                float steering_out = attitude_control.get_steering_out_rate(radians(_desired_yaw_rate_cds / 100.0f),
+                float steering_out = attitude_control.get_steering_out_rate(radians(_desired_yaw_rate_cds * 0.01f),
                                                                             g2.motors.limit.steer_left,
                                                                             g2.motors.limit.steer_right,
                                                                             rover.G_Dt);
@@ -110,9 +110,9 @@ void ModeGuided::update()
         case SubMode::SteeringAndThrottle:
         {
             // handle timeout
-            if (_have_strthr && (AP_HAL::millis() - _strthr_time_ms) > 3000) {
+            if (_have_strthr && (AP_HAL::millis() - _strthr_time_ms) > get_timeout_ms()) {
                 _have_strthr = false;
-                gcs().send_text(MAV_SEVERITY_WARNING, "target not received last 3secs, stopping");
+                GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "target not received last %.1f secs, stopping", get_timeout_ms()/1000.0f);
             }
             if (_have_strthr) {
                 // pass latest steering and throttle directly to motors library
@@ -136,7 +136,7 @@ void ModeGuided::update()
             break;
 
         default:
-            gcs().send_text(MAV_SEVERITY_WARNING, "Unknown GUIDED mode");
+            GCS_SEND_TEXT(MAV_SEVERITY_WARNING, "Unknown GUIDED mode");
             break;
     }
 }
@@ -167,6 +167,7 @@ float ModeGuided::nav_bearing() const
     case SubMode::WP:
         return g2.wp_nav.nav_bearing_cd() * 0.01f;
     case SubMode::HeadingAndSpeed:
+        return have_attitude_target ? wrap_180(_desired_yaw_cd * 0.01f) : 0.0f;
     case SubMode::TurnRateAndSpeed:
         return 0.0f;
     case SubMode::Loiter:
@@ -180,16 +181,16 @@ float ModeGuided::nav_bearing() const
     return 0.0f;
 }
 
-float ModeGuided::crosstrack_error() const
+float ModeGuided::crosstrack_error_m() const
 {
     switch (_guided_mode) {
     case SubMode::WP:
-        return g2.wp_nav.crosstrack_error();
+        return g2.wp_nav.crosstrack_error_m();
     case SubMode::HeadingAndSpeed:
     case SubMode::TurnRateAndSpeed:
         return 0.0f;
     case SubMode::Loiter:
-        return rover.mode_loiter.crosstrack_error();
+        return rover.mode_loiter.crosstrack_error_m();
     case SubMode::SteeringAndThrottle:
     case SubMode::Stop:
         return 0.0f;
@@ -218,7 +219,7 @@ float ModeGuided::get_desired_lat_accel() const
     return 0.0f;
 }
 
-// return distance (in meters) to destination
+// return straight-line distance (in meters) to destination
 float ModeGuided::get_distance_to_destination() const
 {
     switch (_guided_mode) {
@@ -257,17 +258,17 @@ bool ModeGuided::reached_destination() const
 }
 
 // set desired speed in m/s
-bool ModeGuided::set_desired_speed(float speed)
+bool ModeGuided::set_desired_speed(float speed_ms)
 {
     switch (_guided_mode) {
     case SubMode::WP:
-        return g2.wp_nav.set_speed_max(speed);
+        return g2.wp_nav.set_speed_max(speed_ms);
     case SubMode::HeadingAndSpeed:
     case SubMode::TurnRateAndSpeed:
         // speed is set from mavlink message
         return false;
     case SubMode::Loiter:
-        return rover.mode_loiter.set_desired_speed(speed);
+        return rover.mode_loiter.set_desired_speed(speed_ms);
     case SubMode::SteeringAndThrottle:
     case SubMode::Stop:
         // no speed control
@@ -306,6 +307,14 @@ bool ModeGuided::get_desired_location(Location& destination) const
 // set desired location
 bool ModeGuided::set_desired_location(const Location &destination, Location next_destination)
 {
+#if AP_FENCE_ENABLED
+    // reject destination outside the fence
+    if (!rover.fence.check_location_within_fence(destination)) {
+        LOGGER_WRITE_ERROR(LogErrorSubsystem::NAVIGATION, LogErrorCode::DEST_OUTSIDE_FENCE);
+        return false;
+    }
+#endif
+
     if (use_scurves_for_navigation()) {
         // use scurves for navigation
         if (!g2.wp_nav.set_desired_location(destination, next_destination)) {
@@ -322,7 +331,9 @@ bool ModeGuided::set_desired_location(const Location &destination, Location next
     // handle guided specific initialisation and logging
     _guided_mode = SubMode::WP;
     send_notification = true;
+#if HAL_LOGGING_ENABLED
     rover.Log_Write_GuidedTarget((uint8_t)_guided_mode, Vector3f(destination.lat, destination.lng, 0), Vector3f(g2.wp_nav.get_speed_max(), 0.0f, 0.0f));
+#endif
     return true;
 }
 
@@ -338,8 +349,10 @@ void ModeGuided::set_desired_heading_and_speed(float yaw_angle_cd, float target_
     _desired_speed = target_speed;
     have_attitude_target = true;
 
+#if HAL_LOGGING_ENABLED
     // log new target
     rover.Log_Write_GuidedTarget((uint8_t)_guided_mode, Vector3f(_desired_yaw_cd, 0.0f, 0.0f), Vector3f(_desired_speed, 0.0f, 0.0f));
+#endif
 }
 
 void ModeGuided::set_desired_heading_delta_and_speed(float yaw_delta_cd, float target_speed)
@@ -364,8 +377,10 @@ void ModeGuided::set_desired_turn_rate_and_speed(float turn_rate_cds, float targ
     _desired_speed = target_speed;
     have_attitude_target = true;
 
+#if HAL_LOGGING_ENABLED
     // log new target
     rover.Log_Write_GuidedTarget((uint8_t)_guided_mode, Vector3f(_desired_yaw_rate_cds, 0.0f, 0.0f), Vector3f(_desired_speed, 0.0f, 0.0f));
+#endif
 }
 
 // set steering and throttle (both in the range -1 to +1)
@@ -437,5 +452,11 @@ bool ModeGuided::limit_breached() const
 // scurves provide path planning and object avoidance but cannot handle fast updates to the destination (for fast updates use position controller input shaping)
 bool ModeGuided::use_scurves_for_navigation() const
 {
-    return ((rover.g2.guided_options.get() & uint32_t(Options::SCurvesUsedForNavigation)) != 0);
+    return ((g2.guided_options.get() & uint32_t(Options::SCurvesUsedForNavigation)) != 0);
+}
+
+// return guided mode timeout in milliseconds. Only used for velocity, throttle, heading or turn rate control
+uint32_t ModeGuided::get_timeout_ms() const
+{
+    return MAX(g2.guided_timeout, 0.1) * 1000;
 }

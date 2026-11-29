@@ -1,7 +1,11 @@
-#include "AP_Mount_SoloGimbal.h"
+#include "AP_Mount_config.h"
+
 #if HAL_SOLO_GIMBAL_ENABLED
 
+#include "AP_Mount_SoloGimbal.h"
+
 #include "SoloGimbal.h"
+#include <AP_InertialSensor/AP_InertialSensor.h>
 #include <AP_Logger/AP_Logger.h>
 #include <GCS_MAVLink/GCS_MAVLink.h>
 #include <GCS_MAVLink/GCS.h>
@@ -26,22 +30,27 @@ void AP_Mount_SoloGimbal::update_fast()
 // update mount position - should be called periodically
 void AP_Mount_SoloGimbal::update()
 {
+    AP_Mount_Backend::update();
+
     // exit immediately if not initialised
     if (!_initialised) {
         return;
     }
 
+    // change to RC_TARGETING mode if RC input has changed
+    set_rctargeting_on_rcinput_change();
+
     // update based on mount mode
     switch(get_mode()) {
         // move mount to a "retracted" position.  we do not implement a separate servo based retract mechanism
-        case MAV_MOUNT_MODE_RETRACT:
+        case Mode::RETRACT:
             _gimbal.set_lockedToBody(true);
             mnt_target.target_type = MountTargetType::ANGLE;
             mnt_target.angle_rad.set(Vector3f{0,0,0}, false);
             break;
 
         // move mount to a neutral position, typically pointing forward
-        case MAV_MOUNT_MODE_NEUTRAL: {
+        case Mode::NEUTRAL: {
             _gimbal.set_lockedToBody(false);
             const Vector3f &target = _params.neutral_angles.get();
             mnt_target.target_type = MountTargetType::ANGLE;
@@ -50,32 +59,19 @@ void AP_Mount_SoloGimbal::update()
         }
 
         // point to the angles given by a mavlink message
-        case MAV_MOUNT_MODE_MAVLINK_TARGETING:
+        case Mode::MAVLINK_TARGETING:
             // targets are stored while handling the incoming mavlink message
             _gimbal.set_lockedToBody(false);
-            if (mnt_target.target_type == MountTargetType::RATE) {
-                update_angle_target_from_rate(mnt_target.rate_rads, mnt_target.angle_rad);
-            }
             break;
 
         // RC radio manual angle control, but with stabilization from the AHRS
-        case MAV_MOUNT_MODE_RC_TARGETING: {
+        case Mode::RC_TARGETING:
             _gimbal.set_lockedToBody(false);
-            MountTarget rc_target;
-            get_rc_target(mnt_target.target_type, rc_target);
-            switch (mnt_target.target_type) {
-            case MountTargetType::ANGLE:
-                mnt_target.angle_rad = rc_target;
-                break;
-            case MountTargetType::RATE:
-                mnt_target.rate_rads = rc_target;
-                break;
-            }
+            update_mnt_target_from_rc_target();
             break;
-        }
 
         // point mount to a GPS point given by the mission planner
-        case MAV_MOUNT_MODE_GPS_POINT:
+        case Mode::GPS_POINT:
             if (get_angle_target_to_roi(mnt_target.angle_rad)) {
                 mnt_target.target_type = MountTargetType::ANGLE;
                 _gimbal.set_lockedToBody(false);
@@ -83,7 +79,7 @@ void AP_Mount_SoloGimbal::update()
             break;
 
         // point mount to Home location
-        case MAV_MOUNT_MODE_HOME_LOCATION:
+        case Mode::HOME_LOCATION:
             if (get_angle_target_to_home(mnt_target.angle_rad)) {
                 mnt_target.target_type = MountTargetType::ANGLE;
                 _gimbal.set_lockedToBody(false);
@@ -91,7 +87,7 @@ void AP_Mount_SoloGimbal::update()
             break;
 
         // point mount to another vehicle
-        case MAV_MOUNT_MODE_SYSID_TARGET:
+        case Mode::SYSID_TARGET:
             if (get_angle_target_to_sysid(mnt_target.angle_rad)) {
                 mnt_target.target_type = MountTargetType::ANGLE;
                 _gimbal.set_lockedToBody(false);
@@ -101,6 +97,10 @@ void AP_Mount_SoloGimbal::update()
         default:
             // we do not know this mode so do nothing
             break;
+    }
+
+    if (mnt_target.target_type == MountTargetType::RATE) {
+        update_angle_target_from_rate(mnt_target.rate_rads, mnt_target.angle_rad);
     }
 }
 
@@ -122,19 +122,26 @@ void AP_Mount_SoloGimbal::handle_gimbal_report(mavlink_channel_t chan, const mav
     _gimbal.update_target(Vector3f{mnt_target.angle_rad.roll, mnt_target.angle_rad.pitch, mnt_target.angle_rad.get_bf_yaw()});
     _gimbal.receive_feedback(chan,msg);
 
+#if HAL_LOGGING_ENABLED
     AP_Logger *logger = AP_Logger::get_singleton();
     if (logger == nullptr) {
         return;
     }
-
-    if(!_params_saved && logger->logging_started()) {
+#endif
+    if(!_params_saved
+#if HAL_LOGGING_ENABLED
+       && logger->logging_started()
+#endif
+        ) {
         _gimbal.fetch_params();       //last parameter save might not be stored in logger so retry
         _params_saved = true;
     }
 
+#if HAL_LOGGING_ENABLED
     if (_gimbal.get_log_dt() > 1.0f/25.0f) {
         _gimbal.write_logs();
     }
+#endif
 }
 
 void AP_Mount_SoloGimbal::handle_param_value(const mavlink_message_t &msg)

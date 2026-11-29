@@ -1,7 +1,13 @@
 #pragma once
 
+#include <AP_HAL_ChibiOS/AP_HAL_ChibiOS.h>
+
 #define LED_ACTIVITY	1
 #define LED_BOOTLOADER	2
+
+#ifndef AP_FLASH_ECC_CHECK_ENABLED
+#define AP_FLASH_ECC_CHECK_ENABLED defined(STM32H7) && CH_CFG_USE_HEAP
+#endif
 
 /* board info forwarded from board-specific code to booloader */
 struct boardinfo {
@@ -16,10 +22,16 @@ extern struct boardinfo board_info;
 void init_uarts(void);
 int16_t cin(unsigned timeout_ms);
 int cin_word(uint32_t *wp, unsigned timeout_ms);
-void cout(uint8_t *data, uint32_t len);
+void cout(const uint8_t *data, uint32_t len);
 void port_setbaud(uint32_t baudrate);
-
+#if defined(BOOTLOADER_FORWARD_OTG2_SERIAL)
+bool update_otg2_serial_forward(void);
+#endif
 void flash_init();
+
+#if EXT_FLASH_SIZE_MB
+bool ext_flash_read(uint32_t offset, uint8_t *data, uint32_t size);
+#endif
 
 uint32_t flash_func_read_word(uint32_t offset);
 bool flash_func_write_word(uint32_t offset, uint32_t v);
@@ -45,7 +57,14 @@ void led_on(unsigned led);
 void led_off(unsigned led);
 void led_toggle(unsigned led);
 
+void thread_sleep_ms(uint32_t ms);
+void thread_sleep_us(uint32_t us);
+
 void custom_startup(void);
+
+#if AP_FLASH_ECC_CHECK_ENABLED
+void check_ecc_errors(void);
+#endif
 
 // printf to debug uart (or USB)
 extern "C" {

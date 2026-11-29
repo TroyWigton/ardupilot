@@ -22,7 +22,7 @@
 #include <AP_InertialSensor/AP_InertialSensor.h>
 #include <AP_Compass/AP_Compass.h>
 #include <AP_Terrain/AP_Terrain.h>
-#include <AP_HAL/utility/Socket.h>
+#include <AP_HAL/utility/Socket_native.h>
 
 class SimMCast : public SITL::Aircraft {
 public:
@@ -30,11 +30,14 @@ public:
     void update(const struct sitl_input &input) override;
 
 private:
-    SocketAPM sock{true};
-    SocketAPM servo_sock{true};
+    SocketAPM_native sock{true};
+    SocketAPM_native servo_sock{true};
 
     // offset between multicast timestamp and local timestamp
     uint64_t base_time_us;
+
+    // multicast timestamp at first connection, used to make sure we start at zero
+    uint64_t boot_time_us;
 
     void multicast_open();
     void multicast_read();
@@ -52,25 +55,22 @@ class HALSITL::SITL_State : public SITL_State_Common {
 public:
     void init(int argc, char * const argv[]) override;
 
-    bool use_rtscts(void) const {
-        return _use_rtscts;
-    }
-    
     uint16_t base_port(void) const {
         return _base_port;
     }
 
-    // paths for UART devices
-    const char *_uart_path[9] {
+    // paths for UART devices, one per SERIALn including --serial9
+    const char *_serial_path[AP_HAL::HAL::num_serial] {
         "none:0",
-        "GPS1",
         "none:1",
         "sim:adsb",
+        "GPS1",
         "udpclient:127.0.0.1:15550", // for CAN UART test
         "none:5",
         "none:6",
         "none:7",
         "none:8",
+        "none:9",
     };
 
     uint8_t get_instance() const { return _instance; }
@@ -80,7 +80,6 @@ public:
 private:
 
     void wait_clock(uint64_t wait_time_usec);
-    bool _use_rtscts;
     uint16_t _base_port;
 
     const char *defaults_path = HAL_PARAM_DEFAULTS_PATH;

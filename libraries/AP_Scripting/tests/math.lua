@@ -33,6 +33,9 @@
 -- luacheck: ignore 421 (Shadowing a local variable)
 -- luacheck: ignore 581 (Negation of a relational operator - operator can be flipped)
 
+---@diagnostic disable: cast-local-type
+---@diagnostic disable: undefined-global
+
 gcs:send_text(6, "testing numbers and math lib")
 
 local minint = math.mininteger
@@ -529,6 +532,8 @@ assert(0xa.aP4 == 0XAA)
 assert(0x4P-2 == 1)
 assert(0x1.1 == '0x1.' + '+0x.1')
 assert(0Xabcdef.0 == 0x.ABCDEFp+24)
+assert(tonumber('0x1p2147483648') == math.huge)
+assert(tonumber('0x1p-2147483648') == 0)
 
 
 assert(1.1 == 1.+.1)

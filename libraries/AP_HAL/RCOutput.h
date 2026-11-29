@@ -133,6 +133,17 @@ public:
      */
     virtual void     force_safety_off(void) {}
 
+    // prepare the backend for reboot; there's no way back from this
+    virtual void     prepare_for_reboot(void) {
+        // zero the outputs; some backends go further than this to
+        // ensure outputs are stopped.
+        cork();
+        for (uint8_t i=0; i<32; i++) {
+            write(i, 0);
+        }
+        push();
+    }
+
     /*
       setup scaling of ESC output for ESCs that can output a
       percentage of power (such as UAVCAN ESCs). The values are in
@@ -154,6 +165,11 @@ public:
      */
     virtual uint16_t get_erpm(uint8_t chan) const { return 0; }
     virtual float get_erpm_error_rate(uint8_t chan) const { return 100.0f; }
+    /*
+      allow all erpm values to be read and for new updates to be detected - primarily for IOMCU
+     */
+    virtual bool  new_erpm() { return false; }
+    virtual uint32_t  read_erpm(uint16_t* erpm, uint8_t len) { return 0; }
 
     /*
       enable PX4IO SBUS out at the given rate
@@ -189,16 +205,22 @@ public:
       read a series of bytes from a port, using serial parameters from serial_setup_output()
       return the number of bytes read. This is a blocking call
      */
-    virtual uint16_t serial_read_bytes(uint8_t *buf, uint16_t len) { return 0; }
+    virtual uint16_t serial_read_bytes(uint8_t *buf, uint16_t len, uint32_t timeout_us) { return 0; }
     
     /*
       stop serial output. This restores the previous output mode for
       the channel and any other channels that were stopped by
       serial_setup_output()
      */
-    virtual void serial_end(void) {}
+    virtual void serial_end(uint32_t chanmask) {}
     
     /*
+      reset serial output. This re-initializes the DMA configuration to that configured by
+      serial_setup_output()
+     */
+    virtual void serial_reset(uint32_t chanmask) {}
+
+     /*
       output modes. Allows for support of PWM, oneshot and dshot 
     */
     // this enum is used by BLH_OTYPE and ESC_PWM_TYPE on AP_Periph
@@ -262,7 +284,7 @@ public:
       DSHOT_LED3_OFF = 29,
     };
 
-    const uint8_t DSHOT_ZERO_THROTTLE = 48;
+    static constexpr uint8_t DSHOT_ZERO_THROTTLE = 48;
 
     enum DshotEscType {
       DSHOT_ESC_NONE = 0,
@@ -372,6 +394,11 @@ public:
     virtual void write_gpio(uint8_t chan, bool active) {};
 
     /*
+      Force group trigger from all callers rather than just from the main thread
+    */
+    virtual void force_trigger_groups(bool onoff) {};
+
+    /*
      * calculate the prescaler required to achieve the desire bitrate
      */
     static uint32_t calculate_bitrate_prescaler(uint32_t timer_clock, uint32_t target_frequency, bool at_least_freq = false);
@@ -401,7 +428,7 @@ public:
 
     // See WS2812B spec for expected pulse widths
     static constexpr uint32_t NEOP_BIT_WIDTH_TICKS = 8;
-    static constexpr uint32_t NEOP_BIT_0_TICKS = 3;
+    static constexpr uint32_t NEOP_BIT_0_TICKS = 2;
     static constexpr uint32_t NEOP_BIT_1_TICKS = 6;
     // neopixel does not use pulse widths at all
     static constexpr uint32_t PROFI_BIT_0_TICKS = 7;
@@ -417,6 +444,6 @@ protected:
     void append_to_banner(char banner_msg[], uint8_t banner_msg_len, output_mode out_mode, uint8_t low_ch, uint8_t high_ch) const;
     const char* get_output_mode_string(enum output_mode out_mode) const;
 
-    uint16_t _esc_pwm_min;
-    uint16_t _esc_pwm_max;
+    uint16_t _esc_pwm_min = 1000;
+    uint16_t _esc_pwm_max = 2000;
 };

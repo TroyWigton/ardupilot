@@ -4,18 +4,12 @@
 #pragma once
 
 #include <AP_HAL/AP_HAL_Boards.h>
-#include <AP_OpenDroneID/AP_OpenDroneID_config.h>
 #include <AP_HAL/AP_HAL.h>
 #include <GCS_MAVLink/GCS_config.h>
+#include "AP_CheckFirmware_config.h"
 #if HAL_GCS_ENABLED
 #include <GCS_MAVLink/GCS_MAVLink.h>
 #endif
-
-#ifndef AP_CHECK_FIRMWARE_ENABLED
-#define AP_CHECK_FIRMWARE_ENABLED AP_OPENDRONEID_ENABLED
-#endif
-
-#if AP_CHECK_FIRMWARE_ENABLED
 
 enum class check_fw_result_t : uint8_t {
     CHECK_FW_OK = 0,
@@ -28,7 +22,11 @@ enum class check_fw_result_t : uint8_t {
     FAIL_REASON_BAD_LENGTH_DESCRIPTOR = 16,
     FAIL_REASON_BAD_FIRMWARE_SIGNATURE = 17,
     FAIL_REASON_VERIFICATION = 18,
+    FAIL_REASON_BAD_LENGTH_EXTF = 19,
+    FAIL_REASON_EXTF_FAILED_READ = 20,
 };
+
+#if AP_CHECK_FIRMWARE_ENABLED
 
 #ifndef FW_MAJOR
 #define APP_FW_MAJOR 0
@@ -39,7 +37,7 @@ enum class check_fw_result_t : uint8_t {
 #endif
 
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL && !defined(APJ_BOARD_ID)
-// this allows for sitl_periph_gps to build
+// this allows for sitl_periph to build
 #define APJ_BOARD_ID 0
 #endif
 
@@ -57,45 +55,47 @@ enum class check_fw_result_t : uint8_t {
 #define AP_APP_DESCRIPTOR_SIGNATURE_UNSIGNED { 0x40, 0xa2, 0xe4, 0xf1, 0x64, 0x68, 0x91, 0x06 }
 
 struct app_descriptor_unsigned {
-    uint8_t sig[8] = AP_APP_DESCRIPTOR_SIGNATURE_UNSIGNED;
+    uint8_t sig[8];
     // crc1 is the crc32 from firmware start to start of image_crc1
-    uint32_t image_crc1 = 0;
+    uint32_t image_crc1;
     // crc2 is the crc32 from the start of version_major to the end of the firmware
-    uint32_t image_crc2 = 0;
+    uint32_t image_crc2;
     // total size of firmware image in bytes
-    uint32_t image_size = 0;
-    uint32_t git_hash = 0;
+    uint32_t image_size;
+    uint32_t git_hash;
 
     // software version number
-    uint8_t  version_major = APP_FW_MAJOR;
-    uint8_t version_minor = APP_FW_MINOR;
+    uint8_t  version_major;
+    uint8_t version_minor;
     // APJ_BOARD_ID (hardware version). This is also used in CAN NodeInfo
     // with high byte in HardwareVersion.major and low byte in HardwareVersion.minor
-    uint16_t  board_id = APJ_BOARD_ID;
-    uint8_t reserved[8] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    uint16_t  board_id;
+    uint32_t extf_image_size;
+    uint8_t reserved[4];
 };
 
 struct app_descriptor_signed {
-    uint8_t sig[8] = AP_APP_DESCRIPTOR_SIGNATURE_SIGNED;
+    uint8_t sig[8];
     // crc1 is the crc32 from firmware start to start of image_crc1
-    uint32_t image_crc1 = 0;
+    uint32_t image_crc1;
     // crc2 is the crc32 from the start of version_major to the end of the firmware
-    uint32_t image_crc2 = 0;
+    uint32_t image_crc2;
     // total size of firmware image in bytes
-    uint32_t image_size = 0;
-    uint32_t git_hash = 0;
+    uint32_t image_size;
+    uint32_t git_hash;
 
     // firmware signature
-    uint32_t signature_length = 0;
-    uint8_t signature[72] = {};
+    uint32_t signature_length;
+    uint8_t signature[72];
 
     // software version number
-    uint8_t  version_major = APP_FW_MAJOR;
-    uint8_t version_minor = APP_FW_MINOR;
+    uint8_t  version_major;
+    uint8_t version_minor;
     // APJ_BOARD_ID (hardware version). This is also used in CAN NodeInfo
     // with high byte in HardwareVersion.major and low byte in HardwareVersion.minor
-    uint16_t  board_id = APJ_BOARD_ID;
-    uint8_t reserved[8] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+    uint16_t  board_id;
+    uint32_t extf_image_size;
+    uint8_t reserved[4];
 };
 
 #if AP_SIGNED_FIRMWARE
@@ -111,21 +111,12 @@ static_assert(sizeof(app_descriptor_unsigned) == APP_DESCRIPTOR_UNSIGNED_TOTAL_L
 static_assert(sizeof(app_descriptor_signed) == APP_DESCRIPTOR_SIGNED_TOTAL_LENGTH, "app_descriptor_signed incorrect length");
 
 #if AP_SIGNED_FIRMWARE
-
-#define AP_PUBLIC_KEY_LEN 32
-#define AP_PUBLIC_KEY_MAX_KEYS 10
-#define AP_PUBLIC_KEY_SIGNATURE {0x4e, 0xcf, 0x4e, 0xa5, 0xa6, 0xb6, 0xf7, 0x29}
-
-struct PACKED ap_secure_data {
-    uint8_t sig[8] = AP_PUBLIC_KEY_SIGNATURE;
-    struct PACKED {
-        uint8_t key[AP_PUBLIC_KEY_LEN] = {};
-    } public_key[AP_PUBLIC_KEY_MAX_KEYS];
-};
+#include "AP_CheckFirmware_Signing.h"
 #endif
 
 #ifdef HAL_BOOTLOADER_BUILD
 check_fw_result_t check_good_firmware(void);
+const app_descriptor_t *get_app_descriptor(void);
 #else
 void check_firmware_print(void);
 
@@ -164,8 +155,9 @@ public:
     static bool check_signed_bootloader(const uint8_t *fw, uint32_t fw_size);
 
 private:
-#if HAL_GCS_ENABLED
+#if HAL_GCS_ENABLED && AP_SIGNED_FIRMWARE
     static uint8_t session_key[8];
+    static ap_secure_command_sequence secure_command_sequence;
 #endif
 };
 

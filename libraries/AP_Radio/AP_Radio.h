@@ -14,6 +14,10 @@
  */
 #pragma once
 
+#include "AP_Radio_config.h"
+
+#if AP_RADIO_ENABLED
+
 /*
  * base class for direct attached radios
  */
@@ -112,10 +116,10 @@ private:
     AP_Int8 protocol;
     AP_Int8 debug_level;
     AP_Int8 disable_crc;
-    AP_Int8 rssi_chan;
-    AP_Int8 pps_chan;
-    AP_Int8 tx_rssi_chan;
-    AP_Int8 tx_pps_chan;
+    AP_UInt8 rssi_chan;
+    AP_UInt8 pps_chan;
+    AP_UInt8 tx_rssi_chan;
+    AP_UInt8 tx_pps_chan;
     AP_Int8 telem_enable;
     AP_Int8 transmit_power;
     AP_Int8 tx_max_power;
@@ -128,3 +132,5 @@ private:
 
     static AP_Radio *_singleton;
 };
+
+#endif  // AP_RADIO_ENABLED

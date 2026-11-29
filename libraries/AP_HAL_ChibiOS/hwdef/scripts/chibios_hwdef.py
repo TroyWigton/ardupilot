@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 '''
 setup board.h for chibios
 
@@ -7,30 +7,72 @@ AP_FLAKE8_CLEAN
 '''
 
 import argparse
-import sys
 import fnmatch
 import os
-import dma_resolver
-import shlex
-import pickle
 import re
 import shutil
-import filecmp
+import sys
+
+import dma_resolver
+
+sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), '../../../../libraries/AP_HAL/hwdef/scripts'))
+import hwdef  # noqa:E402
 
 
-class ChibiOSHWDef(object):
+class ChibiOSHWDefIncludeNotFoundException(Exception):
+    def __init__(self, hwdef, includer):
+        self.hwdef = hwdef
+        self.includer = includer
+
+
+class ChibiOSHWDef(hwdef.HWDef):
 
     # output variables for each pin
     f4f7_vtypes = ['MODER', 'OTYPER', 'OSPEEDR', 'PUPDR', 'ODR', 'AFRL', 'AFRH']
     f1_vtypes = ['CRL', 'CRH', 'ODR']
     af_labels = ['USART', 'UART', 'SPI', 'I2C', 'SDIO', 'SDMMC', 'OTG', 'JT', 'TIM', 'CAN', 'QUADSPI', 'OCTOSPI', 'ETH', 'MCO']
+    # for the callers which only want to know whether a label names an
+    # alternative function, not which one:
+    af_label_prefixes = tuple(af_labels)
 
-    def __init__(self, bootloader=False, signed_fw=False, outdir=None, hwdef=[], default_params_filepath=None):
-        self.outdir = outdir
-        self.hwdef = hwdef
+    # the pin types a pin line may take; checked for every pin line, so
+    # compiled once here rather than per-call:
+    VALID_PIN_TYPE_RE = re.compile(
+        r'INPUT|OUTPUT|TIM\d+|USART\d+|UART\d+|ADC\d+|'
+        r'SPI\d+|OTG\d+|SWD|CAN\d?|I2C\d+|CS|'
+        r'SDMMC\d+|SDIO|QUADSPI\d|OCTOSPI\d|ETH\d|RCC'
+    )
+
+    # the peripheral number in a pin's type must match the one in its
+    # label; these are checked for every pin line, so are compiled here
+    # rather than per-call:
+    TIM_TYPE_RE = re.compile(r'TIM(\d+)')
+    TIM_LABEL_RE = re.compile(r'TIM(\d+)_CH\d+')
+    CAN_TYPE_RE = re.compile(r'CAN(\d+)')
+    CAN_LABEL_RE = re.compile(r'CAN(\d+)_(RX|TX)')
+    UART_INV_LABEL_RE = re.compile(r'US?ART\d+_(TXINV|RXINV)')
+    USART_TYPE_RE = re.compile(r'USART(\d+)')
+    USART_LABEL_RE = re.compile(r'USART(\d+)_(RX|TX|CTS|RTS|CTS_GPIO)')
+    UART_TYPE_RE = re.compile(r'UART(\d+)')
+    UART_LABEL_RE = re.compile(r'UART(\d+)_(RX|TX|CTS|RTS|CTS_GPIO)')
+
+    def __init__(self, bootloader=False, signed_fw=False, mass_storage_option=None,
+                 default_params_filepath=None, **kwargs):
+        super(ChibiOSHWDef, self).__init__(**kwargs)
         self.bootloader = bootloader
         self.signed_fw = signed_fw
+        self.mass_storage_option = mass_storage_option
+        self.usb_mass_storage_enabled = False
         self.default_params_filepath = default_params_filepath
+        self.processed_defaults_filepath = None
+        self.have_defaults_file = False
+
+        # modules for MCUs we have already imported, by MCU name:
+        self.mcu_lib_cache = {}
+
+        # if true then parameters will be appended in special apj-tool
+        # section at end of binary:
+        self.force_apj_default_parameters = False
 
         self.default_gpio = ['INPUT', 'FLOATING']
 
@@ -54,9 +96,6 @@ class ChibiOSHWDef(object):
         self.ports = self.pincount.keys()
 
         self.portmap = {}
-
-        # dictionary of all config lines, indexed by first word
-        self.config = {}
 
         # alternate pin mappings
         self.altmap = {}
@@ -82,37 +121,22 @@ class ChibiOSHWDef(object):
         # list of WSPI devices
         self.wspidev = []
 
-        # dictionary of ROMFS files
-        self.romfs = {}
-
         # SPI bus list
         self.spi_list = []
 
         # list of WSPI devices
         self.wspi_list = []
 
-        # all config lines in order
-        self.alllines = []
-
-        # allow for extra env vars
-        self.env_vars = {}
-
         # build flags for ChibiOS makefiles
         self.build_flags = []
 
         # sensor lists
-        self.imu_list = []
-        self.compass_list = []
-        self.baro_list = []
         self.airspeed_list = []
 
-        # output lines:
-        self.all_lines = []
+        # dataflash config
+        self.dataflash_list = []
 
         self.dma_exclude_pattern = []
-
-        # map from uart names to SERIALn numbers
-        self.uart_serial_num = {}
 
         self.mcu_type = None
         self.dual_USB_enabled = False
@@ -120,29 +144,21 @@ class ChibiOSHWDef(object):
         # list of device patterns that can't be shared
         self.dma_noshare = []
 
-        # integer defines
-        self.intdefines = {}
-
-    def is_int(self, str):
-        '''check if a string is an integer'''
-        try:
-            int(str)
-        except Exception:
-            return False
-        return True
-
-    def error(self, str):
-        '''show an error and exit'''
-        print("Error: " + str)
-        sys.exit(1)
+        # list of shared up timers
+        self.shared_up = []
 
     def get_mcu_lib(self, mcu):
         '''get library file for the chosen MCU'''
         import importlib
+        # this is called for every pin line, so remember what we found:
+        if mcu in self.mcu_lib_cache:
+            return self.mcu_lib_cache[mcu]
         try:
-            return importlib.import_module(mcu)
+            lib = importlib.import_module(mcu)
         except ImportError:
             self.error("Unable to find module for MCU %s" % mcu)
+        self.mcu_lib_cache[mcu] = lib
+        return lib
 
     def setup_mcu_type_defaults(self):
         '''setup defaults for given mcu type'''
@@ -176,22 +192,20 @@ class ChibiOSHWDef(object):
             alt_map = lib.AltFunction_map
         else:
             # just check if Alt Func is available or not
-            for label in self.af_labels:
-                if function.startswith(label):
-                    return 0
+            if function.startswith(self.af_label_prefixes):
+                return 0
             return None
 
-        if function and function.endswith("_RTS") and (
+        if function and (function.endswith("_RTS") or function.endswith("_CTS_GPIO")) and (
                 function.startswith('USART') or function.startswith('UART')):
-            # we do software RTS
+            # we do software RTS and can do either software CTS or hardware CTS
             return None
 
-        for label in self.af_labels:
-            if function.startswith(label):
-                s = pin + ":" + function
-                if s not in alt_map:
-                    self.error("Unknown pin function %s for MCU %s" % (s, mcu))
-                return alt_map[s]
+        if function.startswith(self.af_label_prefixes):
+            s = pin + ":" + function
+            if s not in alt_map:
+                self.error("Unknown pin function %s for MCU %s" % (s, mcu))
+            return alt_map[s]
         return None
 
     def have_type_prefix(self, ptype):
@@ -611,9 +625,9 @@ class ChibiOSHWDef(object):
                 'I2C*SCL' : 'PERIPH_TYPE::I2C_SCL',
                 'EXTERN_GPIO*' : 'PERIPH_TYPE::GPIO',
             }
-            for k in patterns.keys():
-                if fnmatch.fnmatch(self.label, k):
-                    return patterns[k]
+            for key, value in patterns.items():
+                if fnmatch.fnmatch(self.label, key):
+                    return value
             return 'PERIPH_TYPE::OTHER'
 
         def periph_instance(self):
@@ -660,7 +674,7 @@ class ChibiOSHWDef(object):
             ret = self.config[name][column]
 
         if type is not None:
-            if type == int and ret.startswith('0x'):
+            if type is int and ret.startswith('0x'):
                 try:
                     ret = int(ret, 16)
                 except Exception:
@@ -671,6 +685,25 @@ class ChibiOSHWDef(object):
                 except Exception:
                     self.error("Badly formed config value %s (got %s)" % (name, ret))
         return ret
+
+    def get_boolean_define(self, name):
+        '''return an explicit boolean hwdef define, or None if absent'''
+        if name in self.build_option_defines:
+            value = str(self.build_option_defines[name])
+        else:
+            value = None
+            for line in reversed(self.alllines):
+                fields = self.split_line(line, posix=False)
+                if len(fields) >= 3 and fields[0] == 'define' and fields[1] == name:
+                    value = fields[2]
+                    break
+        if value is None:
+            return None
+        if value in ('1', 'TRUE'):
+            return True
+        if value in ('0', 'FALSE'):
+            return False
+        self.error("define %s must be a boolean value" % name)
 
     def get_mcu_config(self, name, required=False):
         '''get a value from the mcu dictionary'''
@@ -683,12 +716,32 @@ class ChibiOSHWDef(object):
             return None
         return lib.mcu[name]
 
+    def mcu_uses_I2Cv4(self):
+        '''return True if this MCU uses the ChibiOS I2Cv4 LLD driver, which
+        uses a single DMA channel per I2C peripheral (shared between TX and
+        RX) rather than separate RX and TX streams'''
+        lib = self.get_mcu_lib(self.mcu_type)
+        platform_mk = getattr(lib, 'build', {}).get('CHIBIOS_PLATFORM_MK', '')
+        # ChibiOS platform directories whose platform.mk pulls in LLD/I2Cv4
+        i2cv4_platforms = (
+            'STM32G0xx/',
+            'STM32G4xx/',
+            'STM32C0xx/',
+            'STM32U0xx/',
+            'STM32U3xx/',
+            'STM32H5xx/',
+            'STM32L4xx+/',
+        )
+        return any(p in platform_mk for p in i2cv4_platforms)
+
     def get_ram_reserve_start(self):
-        '''get amount of memory to reserve for bootloader comms'''
+        '''get amount of memory to reserve for bootloader comms and the address if non-zero'''
         ram_reserve_start = self.get_config('RAM_RESERVE_START', default=0, type=int)
         if ram_reserve_start == 0 and self.is_periph_fw():
             ram_reserve_start = 256
-        return ram_reserve_start
+        ram_map_bootloader = self.get_ram_map(use_bootloader=True)
+        ram0_start_address = ram_map_bootloader[0][0]
+        return ram_reserve_start, ram0_start_address
 
     def make_line(self, label):
         '''return a line for a label'''
@@ -698,6 +751,12 @@ class ChibiOSHWDef(object):
         else:
             line = "0"
         return line
+
+    def disable_can(self, f):
+        '''setup for a non-CAN enabled board'''
+        f.write("#define HAL_NUM_CAN_IFACES 0\n")
+        f.write("#undef HAL_ENABLE_DRONECAN_DRIVERS\n")
+        f.write("#define HAL_ENABLE_DRONECAN_DRIVERS 0\n")
 
     def enable_can(self, f):
         '''setup for a CAN enabled board'''
@@ -714,7 +773,7 @@ class ChibiOSHWDef(object):
             can_order = [int(s) for s in can_order_str]
         else:
             can_order = []
-            for i in range(1, 3):
+            for i in range(1, 4):
                 if 'CAN%u' % i in self.bytype or (i == 1 and 'CAN' in self.bytype):
                     can_order.append(i)
 
@@ -735,7 +794,7 @@ class ChibiOSHWDef(object):
             f.write('#define CAN1_BASE CAN_BASE\n')
         self.env_vars['HAL_NUM_CAN_IFACES'] = str(len(base_list))
 
-        if self.mcu_series.startswith("STM32H7") and not args.bootloader:
+        if self.mcu_series.startswith("STM32H7") and not self.is_bootloader_fw():
             # set maximum supported canfd bit rate in MBits/sec
             canfd_supported = int(self.get_config('CANFD_SUPPORTED', 0, default=4, required=False))
             f.write('#define HAL_CANFD_SUPPORTED %d\n' % canfd_supported)
@@ -745,38 +804,38 @@ class ChibiOSHWDef(object):
             f.write('#define HAL_CANFD_SUPPORTED %d\n' % canfd_supported)
             self.env_vars['HAL_CANFD_SUPPORTED'] = canfd_supported
 
-    def has_sdcard_spi(self):
-        '''check for sdcard connected to spi bus'''
+    def has_dataflash_spi(self):
+        '''check for dataflash connected to spi bus'''
         for dev in self.spidev:
-            if(dev[0] == 'sdcard'):
+            if dev[0] == 'dataflash':
                 return True
         return False
 
-    def get_ram_map(self):
+    def has_sdcard_spi(self):
+        '''check for sdcard connected to spi bus'''
+        for dev in self.spidev:
+            if dev[0] == 'sdcard':
+                return True
+        return False
+
+    def get_ram_map(self, use_bootloader=False):
         '''get RAM_MAP. May be different for bootloader'''
-        if 'APP_RAM_START' not in self.env_vars:
-            self.env_vars['APP_RAM_START'] = None
-        if args.bootloader:
+        if self.is_bootloader_fw() or use_bootloader:
             ram_map = self.get_mcu_config('RAM_MAP_BOOTLOADER', False)
             if ram_map is not None:
-                app_ram_map = self.get_mcu_config('RAM_MAP', False)
-                if app_ram_map is not None and app_ram_map[0][0] != ram_map[0][0]:
-                    # we need to find the location of app_ram_map[0] in ram_map
-                    for i in range(len(ram_map)):
-                        if app_ram_map[0][0] == ram_map[i][0] and self.env_vars['APP_RAM_START'] is None:
-                            self.env_vars['APP_RAM_START'] = i
                 return ram_map
         elif self.env_vars['EXT_FLASH_SIZE_MB'] and not self.env_vars['INT_FLASH_PRIMARY']:
             ram_map = self.get_mcu_config('RAM_MAP_EXTERNAL_FLASH', False)
             if ram_map is not None:
                 return ram_map
         elif int(self.env_vars.get('USE_ALT_RAM_MAP', 0)) == 1:
-            print("Using ALT_RAM_MAP")
+            self.progress("Using ALT_RAM_MAP")
             return self.get_mcu_config('ALT_RAM_MAP', True)
         return self.get_mcu_config('RAM_MAP', True)
 
     def get_flash_pages_sizes(self):
         mcu_series = self.mcu_series
+        mcu_type = self.mcu_type
         if mcu_series.startswith('STM32F4') or mcu_series.startswith('CKS32F4'):
             if self.get_config('FLASH_SIZE_KB', type=int) == 512:
                 return [16, 16, 16, 16, 64, 128, 128, 128]
@@ -803,6 +862,8 @@ class ChibiOSHWDef(object):
                         256, 256, 256, 256]
             else:
                 raise Exception("Unsupported flash size %u" % self.get_config('FLASH_SIZE_KB', type=int))
+        elif mcu_type.startswith('STM32H7A'):
+            return [8] * (self.get_config('FLASH_SIZE_KB', type=int)//8)
         elif mcu_series.startswith('STM32H7'):
             return [128] * (self.get_config('FLASH_SIZE_KB', type=int)//128)
         elif mcu_series.startswith('STM32F100') or mcu_series.startswith('STM32F103'):
@@ -833,20 +894,6 @@ class ChibiOSHWDef(object):
             offset += pages[i]
         return offset
 
-    def load_file_with_include(self, fname):
-        '''load a file as an array of lines, processing any include lines'''
-        lines = open(fname, 'r').readlines()
-        ret = []
-        for line in lines:
-            if line.startswith("include"):
-                a = shlex.split(line)
-                if len(a) > 1 and a[0] == "include":
-                    fname2 = os.path.relpath(os.path.join(os.path.dirname(fname), a[1]))
-                    ret.extend(self.load_file_with_include(fname2))
-                    continue
-            ret.append(line)
-        return ret
-
     def get_storage_flash_page(self):
         '''get STORAGE_FLASH_PAGE either from this hwdef or from hwdef.dat
            in the same directory if this is a bootloader
@@ -854,8 +901,8 @@ class ChibiOSHWDef(object):
         storage_flash_page = self.get_config('STORAGE_FLASH_PAGE', default=None, type=int, required=False)
         if storage_flash_page is not None:
             return storage_flash_page
-        if args.bootloader and args.hwdef[0].find("-bl") != -1:
-            hwdefdat = args.hwdef[0].replace("-bl", "")
+        if self.is_bootloader_fw() and self.hwdef[0].find("-bl") != -1:
+            hwdefdat = self.hwdef[0].replace("-bl", "")
             if os.path.exists(hwdefdat):
                 ret = None
                 lines = self.load_file_with_include(hwdefdat)
@@ -874,6 +921,8 @@ class ChibiOSHWDef(object):
         storage_flash_page = self.get_storage_flash_page()
         pages = self.get_flash_pages_sizes()
         page_size = pages[storage_flash_page] * 1024
+        if self.intdefines.get('AP_FLASH_STORAGE_DOUBLE_PAGE', 0) == 1:
+            page_size *= 2
         storage_size = self.intdefines.get('HAL_STORAGE_SIZE', None)
         if storage_size is None:
             self.error('Need HAL_STORAGE_SIZE define')
@@ -882,30 +931,80 @@ class ChibiOSHWDef(object):
         if page_size == 16384 and storage_size > 15360:
             self.error("HAL_STORAGE_SIZE invalid, needs to be 15360")
 
-    def get_numeric_board_id(self):
-        '''return a numeric board ID, which may require mapping a string to a
-        number via board_list.txt'''
-        some_id = self.get_config('APJ_BOARD_ID')
-        if some_id.isnumeric():
-            return some_id
+    def enable_networking(self, f):
+        f.write('''
+#ifndef AP_NETWORKING_ENABLED
+#define AP_NETWORKING_ENABLED 1
+#endif
+#define CH_CFG_USE_MAILBOXES 1
+''')
 
-        board_types_filename = "board_types.txt"
-        topdir = os.path.join(os.path.dirname(os.path.realpath(__file__)), '../../../..')
-        board_types_dirpath = os.path.join(topdir, "Tools", "AP_Bootloader")
-        board_types_filepath = os.path.join(board_types_dirpath, board_types_filename)
-        for line in open(board_types_filepath, 'r'):
-            m = re.match(r"(?P<name>[-\w]+)\s+(?P<board_id>\d+)", line)
-            if m is None:
-                continue
-            if m.group('name') == some_id:
-                return m.group('board_id')
+    def write_crashdump_config(self, f, flash_size):
+        '''write crashdump config defines'''
+        is_periph = self.is_periph_fw()
+        legacy_enabled = self.intdefines.get('AP_CRASHDUMP_ENABLED')
+        if legacy_enabled is None:
+            crashdump_default = (flash_size >= 2048 and
+                                 not self.is_bootloader_fw() and
+                                 not is_periph)
+        else:
+            crashdump_default = bool(legacy_enabled) and not is_periph
+        crashdump_allowed = legacy_enabled is None or bool(legacy_enabled)
+        has_sdmmc = self.have_type_prefix('SDMMC')
+        has_sdio = self.have_type_prefix('SDIO')
+        has_sdcard_spi = self.has_sdcard_spi()
+        has_fatfs_sdcard = (
+            len(self.dataflash_list) == 0 and
+            (has_sdmmc or has_sdio or has_sdcard_spi))
+        supported_sdc = (
+            (self.mcu_series.startswith(('STM32H7', 'STM32F7', 'STM32L4')) and has_sdmmc) or
+            (self.mcu_series.startswith('STM32F4') and has_sdio))
+        supported_spi = (
+            self.mcu_series.startswith(('STM32H7', 'STM32F7', 'STM32F4', 'STM32L4')) and
+            has_sdcard_spi)
+        crashdump_fatfs_supported = has_fatfs_sdcard and (supported_sdc or supported_spi)
+        crashdump_flash_requested = bool(self.intdefines.get('AP_CRASHDUMP_FLASH_ENABLED', False))
+        crashdump_fatfs_default = (crashdump_default and crashdump_fatfs_supported and
+                                   not crashdump_flash_requested)
+        crashdump_fatfs = (bool(self.intdefines.get('AP_CRASHDUMP_FATFS_ENABLED',
+                                                    crashdump_fatfs_default)) and
+                           crashdump_fatfs_supported and
+                           crashdump_allowed)
+        crashdump_flash_default = crashdump_default and not crashdump_fatfs_supported
+        crashdump_flash = (
+            bool(self.intdefines.get('AP_CRASHDUMP_FLASH_ENABLED',
+                                     crashdump_flash_default)) and
+            crashdump_allowed)
+        if is_periph:
+            crashdump_fatfs = False
+            crashdump_flash = False
+            f.write('#undef AP_CRASHDUMP_FATFS_ENABLED\n')
+            f.write('#define AP_CRASHDUMP_FATFS_ENABLED 0\n')
+        elif crashdump_fatfs_supported:
+            f.write('#ifndef AP_CRASHDUMP_FATFS_ENABLED\n')
+            f.write('#define AP_CRASHDUMP_FATFS_ENABLED %u\n' % crashdump_fatfs)
+            f.write('#endif\n')
+        else:
+            # Do not allow a build option to select a backend without a usable transport.
+            f.write('#undef AP_CRASHDUMP_FATFS_ENABLED\n')
+            f.write('#define AP_CRASHDUMP_FATFS_ENABLED 0\n')
+        if is_periph:
+            f.write('#undef AP_CRASHDUMP_FLASH_ENABLED\n')
+            f.write('#define AP_CRASHDUMP_FLASH_ENABLED 0\n')
+        else:
+            f.write('#ifndef AP_CRASHDUMP_FLASH_ENABLED\n')
+            f.write('#define AP_CRASHDUMP_FLASH_ENABLED %u\n' % crashdump_flash)
+            f.write('#endif\n')
+        f.write('#undef AP_CRASHDUMP_ENABLED\n')
+        f.write('#define AP_CRASHDUMP_ENABLED (AP_CRASHDUMP_FATFS_ENABLED || AP_CRASHDUMP_FLASH_ENABLED)\n')
 
-        raise ValueError("Unable to map (%s) to a board ID using %s" %
-                         (some_id, board_types_filepath))
+        self.env_vars['CRASHDUMP_FATFS_SUPPORTED'] = crashdump_fatfs_supported
+        self.env_vars['ENABLE_CRASHDUMP_FATFS'] = crashdump_fatfs
+        self.env_vars['ENABLE_CRASHDUMP_FLASH'] = crashdump_flash
+        self.env_vars['ENABLE_CRASHDUMP'] = crashdump_fatfs or crashdump_flash
 
     def write_mcu_config(self, f):
         '''write MCU config defines'''
-        f.write('#define CHIBIOS_BOARD_NAME "%s"\n' % os.path.basename(os.path.dirname(args.hwdef[0])))
         f.write('// MCU type (ChibiOS define)\n')
         f.write('#define %s_MCUCONF\n' % self.get_config('MCU'))
         mcu_subtype = self.get_config('MCU', 1)
@@ -919,15 +1018,24 @@ class ChibiOSHWDef(object):
             f.write('#define HAL_STDOUT_SERIAL %s\n\n' % self.get_config('STDOUT_SERIAL'))
             f.write('// baudrate used for stdout (printf)\n')
             f.write('#define HAL_STDOUT_BAUDRATE %u\n\n' % self.get_config('STDOUT_BAUDRATE', type=int))
-        if self.have_type_prefix('SDIO'):
+        if len(self.dataflash_list) > 0:
+            # we only support dataflash OR sdcard, so prioritize dataflash if its been explicitly configured
+            f.write('#define HAL_USE_FATFS FALSE\n\n')
+            f.write('#define HAL_USE_SDC FALSE\n')
+            self.build_flags.append('USE_FATFS=no')
+        elif self.have_type_prefix('SDIO'):
             f.write('// SDIO available, enable POSIX filesystem support\n')
-            f.write('#define USE_POSIX\n\n')
+            f.write('#define USE_POSIX\n')
+            f.write('#define HAL_OS_POSIX_IO TRUE\n\n')
+            f.write('#define HAL_USE_FATFS TRUE\n\n')
             f.write('#define HAL_USE_SDC TRUE\n')
             self.build_flags.append('USE_FATFS=yes')
             self.env_vars['WITH_FATFS'] = "1"
         elif self.have_type_prefix('SDMMC2'):
             f.write('// SDMMC2 available, enable POSIX filesystem support\n')
-            f.write('#define USE_POSIX\n\n')
+            f.write('#define USE_POSIX\n')
+            f.write('#define HAL_OS_POSIX_IO TRUE\n\n')
+            f.write('#define HAL_USE_FATFS TRUE\n\n')
             f.write('#define HAL_USE_SDC TRUE\n')
             f.write('#define STM32_SDC_USE_SDMMC2 TRUE\n')
             f.write('#define HAL_USE_SDMMC 1\n')
@@ -935,7 +1043,9 @@ class ChibiOSHWDef(object):
             self.env_vars['WITH_FATFS'] = "1"
         elif self.have_type_prefix('SDMMC'):
             f.write('// SDMMC available, enable POSIX filesystem support\n')
-            f.write('#define USE_POSIX\n\n')
+            f.write('#define USE_POSIX\n')
+            f.write('#define HAL_USE_FATFS TRUE\n\n')
+            f.write('#define HAL_OS_POSIX_IO TRUE\n\n')
             f.write('#define HAL_USE_SDC TRUE\n')
             f.write('#define STM32_SDC_USE_SDMMC1 TRUE\n')
             f.write('#define HAL_USE_SDMMC 1\n')
@@ -943,13 +1053,16 @@ class ChibiOSHWDef(object):
             self.env_vars['WITH_FATFS'] = "1"
         elif self.has_sdcard_spi():
             f.write('// MMC via SPI available, enable POSIX filesystem support\n')
-            f.write('#define USE_POSIX\n\n')
+            f.write('#define USE_POSIX\n')
+            f.write('#define HAL_USE_FATFS TRUE\n\n')
+            f.write('#define HAL_OS_POSIX_IO TRUE\n\n')
             f.write('#define HAL_USE_MMC_SPI TRUE\n')
             f.write('#define HAL_USE_SDC FALSE\n')
             f.write('#define HAL_SDCARD_SPI_HOOK TRUE\n')
             self.build_flags.append('USE_FATFS=yes')
             self.env_vars['WITH_FATFS'] = "1"
         else:
+            f.write('#define HAL_USE_FATFS FALSE\n\n')
             f.write('#define HAL_USE_SDC FALSE\n')
             self.build_flags.append('USE_FATFS=no')
         if 'OTG1' in self.bytype:
@@ -964,21 +1077,26 @@ class ChibiOSHWDef(object):
         if 'OTG2' in self.bytype:
             f.write('#define STM32_USB_USE_OTG2                  TRUE\n')
 
+        if self.is_normal_fw():
+            f.write('#define AP_REBOOT_MASS_STORAGE_ENABLED %u\n' % self.usb_mass_storage_enabled)
+        if self.usb_mass_storage_enabled:
+            f.write('''
+#define HAL_USB_MSD_BOOT_ENABLED 1
+#define HAL_USE_USB_MSD TRUE
+#define USB_MSD_THREAD_WA_SIZE 1024
+#define USB_USE_WAIT TRUE
+''')
+            self.build_flags.append('USE_USB_MSD=yes')
+
         if 'ETH1' in self.bytype:
-            self.build_flags.append('USE_LWIP=yes')
+            self.enable_networking(f)
             f.write('''
 
-#ifndef AP_NETWORKING_ENABLED
-// Configure for Ethernet support
-#define AP_NETWORKING_ENABLED               1
-#define CH_CFG_USE_MAILBOXES                TRUE
 #define HAL_USE_MAC                         TRUE
 #define MAC_USE_EVENTS                      TRUE
 #define STM32_ETH_BUFFERS_EXTERN
-#endif
 
 ''')
-
         defines = self.get_mcu_config('DEFINES', False)
         if defines is not None:
             for d in defines.keys():
@@ -986,8 +1104,11 @@ class ChibiOSHWDef(object):
                 f.write("#ifndef %s\n#define %s %s\n#endif\n" % (d, d, v))
         else:
             defines = {}
-        # enable RNG for all H7 chips
-        if self.mcu_series.startswith("STM32H7") and 'HAL_USE_HW_RNG' not in defines.keys():
+        # Signed firmware needs true randomness for key management. The HAL
+        # implementation remains unavailable on MCUs with no RNG peripheral.
+        if ((self.mcu_series.startswith("STM32H7") or
+             (self.signed_fw and self.is_normal_fw())) and
+                'HAL_USE_HW_RNG' not in defines.keys()):
             f.write("#define HAL_USE_HW_RNG TRUE\n")
         elif 'HAL_USE_HW_RNG' not in defines.keys():
             f.write("#define HAL_USE_HW_RNG FALSE\n")
@@ -1011,6 +1132,12 @@ class ChibiOSHWDef(object):
         else:
             self.env_vars['IOMCU_FW'] = 0
 
+        # check if heater pin defined
+        if 'HEATER' in self.bylabel.keys():
+            self.env_vars['IOMCU_FW_WITH_HEATER'] = 1
+        else:
+            self.env_vars['IOMCU_FW_WITH_HEATER'] = 0
+
         if self.get_config('PERIPH_FW', required=False):
             self.env_vars['PERIPH_FW'] = self.get_config('PERIPH_FW')
         else:
@@ -1024,17 +1151,17 @@ class ChibiOSHWDef(object):
             if d.startswith('define '):
                 if 'HAL_USE_CAN' in d:
                     using_chibios_can = True
-                f.write('#define %s\n' % d[7:])
-                # extract numerical defines for processing by other parts of the script
-                result = re.match(r'define\s*([A-Z_]+)\s*([0-9]+)', d)
-                if result:
-                    self.intdefines[result.group(1)] = int(result.group(2))
+                if d.split()[1] == 'AP_REBOOT_MASS_STORAGE_ENABLED':
+                    continue
+                f.write(self.define_line(d))
 
-        if self.intdefines.get('HAL_USE_USB_MSD', 0) == 1:
-            self.build_flags.append('USE_USB_MSD=yes')
+        if self.intdefines.get('AP_NETWORKING_ENABLED', 0) == 1:
+            self.enable_networking(f)
 
         if self.have_type_prefix('CAN') and not using_chibios_can:
             self.enable_can(f)
+        else:
+            self.disable_can(f)
         flash_size = self.get_config('FLASH_SIZE_KB', type=int)
         f.write('#define BOARD_FLASH_SIZE %u\n' % flash_size)
         self.env_vars['BOARD_FLASH_SIZE'] = flash_size
@@ -1044,7 +1171,7 @@ class ChibiOSHWDef(object):
         f.write('\n// location of loaded firmware\n')
         f.write('#define FLASH_LOAD_ADDRESS 0x%08x\n' % (0x08000000 + flash_reserve_start*1024))
         # can be no persistent parameters if no space allocated for them
-        if not args.bootloader and flash_reserve_start == 0:
+        if not self.is_bootloader_fw() and flash_reserve_start == 0:
             f.write('#define HAL_ENABLE_SAVE_PERSISTENT_PARAMS 0\n')
 
         f.write('#define EXT_FLASH_SIZE_MB %u\n' % self.get_config('EXT_FLASH_SIZE_MB', default=0, type=int))
@@ -1053,7 +1180,7 @@ class ChibiOSHWDef(object):
 
         self.env_vars['EXT_FLASH_SIZE_MB'] = self.get_config('EXT_FLASH_SIZE_MB', default=0, type=int)
         self.env_vars['INT_FLASH_PRIMARY'] = self.get_config('INT_FLASH_PRIMARY', default=False, type=bool)
-        if self.env_vars['EXT_FLASH_SIZE_MB'] and not args.bootloader and not self.env_vars['INT_FLASH_PRIMARY']:
+        if self.env_vars['EXT_FLASH_SIZE_MB'] and not self.is_bootloader_fw() and not self.env_vars['INT_FLASH_PRIMARY']:
             f.write('#define CRT0_AREAS_NUMBER 4\n')
             f.write('#define __FASTRAMFUNC__ __attribute__ ((__section__(".fastramfunc")))\n')
             f.write('#define __RAMFUNC__ __attribute__ ((__section__(".ramfunc")))\n')
@@ -1071,7 +1198,7 @@ class ChibiOSHWDef(object):
         storage_flash_page = self.get_storage_flash_page()
         flash_reserve_end = self.get_config('FLASH_RESERVE_END_KB', default=0, type=int)
         if storage_flash_page is not None:
-            if not args.bootloader:
+            if not self.is_bootloader_fw():
                 f.write('#define STORAGE_FLASH_PAGE %u\n' % storage_flash_page)
                 self.validate_flash_storage_size()
             elif self.get_config('FLASH_RESERVE_END_KB', type=int, required=False) is None:
@@ -1081,15 +1208,12 @@ class ChibiOSHWDef(object):
                 # storage at end of flash - leave room
                 if offset > bl_offset:
                     flash_reserve_end = flash_size - offset
+            if self.is_bootloader_fw():
+                f.write('#define STORAGE_FLASH_START_PAGE %u\n' % storage_flash_page)
 
-        crashdump_enabled = bool(self.intdefines.get('AP_CRASHDUMP_ENABLED', (flash_size >= 2048 and not args.bootloader)))
-        # lets pick a flash sector for Crash log
-        f.write('#ifndef AP_CRASHDUMP_ENABLED\n')
-        f.write('#define AP_CRASHDUMP_ENABLED %u\n' % crashdump_enabled)
-        f.write('#endif\n')
-        self.env_vars['ENABLE_CRASHDUMP'] = crashdump_enabled
+        self.write_crashdump_config(f, flash_size)
 
-        if args.bootloader:
+        if self.is_bootloader_fw():
             if self.env_vars['EXT_FLASH_SIZE_MB'] and not self.env_vars['INT_FLASH_PRIMARY']:
                 f.write('\n// location of loaded firmware in external flash\n')
                 f.write('#define APP_START_ADDRESS 0x%08x\n' % (0x90000000 + self.get_config(
@@ -1100,31 +1224,31 @@ class ChibiOSHWDef(object):
             f.write('#define APP_START_OFFSET_KB %u\n' % self.get_config('APP_START_OFFSET_KB', default=0, type=int))
         f.write('\n')
 
+        ram_reserve_start, ram0_start_address = self.get_ram_reserve_start()
+        f.write('#define HAL_RAM0_START 0x%08x\n' % ram0_start_address)
+        if ram_reserve_start > 0:
+            f.write('#define HAL_RAM_RESERVE_START 0x%08x\n' % ram_reserve_start)
+
         ram_map = self.get_ram_map()
+
         f.write('// memory regions\n')
         regions = []
         cc_regions = []
         total_memory = 0
+        cc_total_memory = 0
         for (address, size, flags) in ram_map:
             size *= 1024
             cc_regions.append('{0x%08x, 0x%08x, CRASH_CATCHER_BYTE }' % (address, address + size))
-            if self.env_vars['APP_RAM_START'] is not None and address == ram_map[self.env_vars['APP_RAM_START']][0]:
-                ram_reserve_start = self.get_ram_reserve_start()
+            cc_total_memory += size
+            if address == ram0_start_address:
                 address += ram_reserve_start
                 size -= ram_reserve_start
             regions.append('{(void*)0x%08x, 0x%08x, 0x%02x }' % (address, size, flags))
             total_memory += size
         f.write('#define HAL_MEMORY_REGIONS %s\n' % ', '.join(regions))
         f.write('#define HAL_CC_MEMORY_REGIONS %s\n' % ', '.join(cc_regions))
+        f.write('#define HAL_CC_MEMORY_TOTAL_BYTES %u\n' % cc_total_memory)
         f.write('#define HAL_MEMORY_TOTAL_KB %u\n' % (total_memory/1024))
-
-        if self.env_vars['APP_RAM_START'] is not None:
-            f.write('#define HAL_RAM0_START 0x%08x\n' % ram_map[self.env_vars['APP_RAM_START']][0])
-        else:
-            f.write('#define HAL_RAM0_START 0x%08x\n' % ram_map[0][0])
-        ram_reserve_start = self.get_ram_reserve_start()
-        if ram_reserve_start > 0:
-            f.write('#define HAL_RAM_RESERVE_START 0x%08x\n' % ram_reserve_start)
 
         f.write('\n// CPU serial number (12 bytes)\n')
         udid_start = self.get_mcu_config('UDID_START')
@@ -1155,7 +1279,7 @@ class ChibiOSHWDef(object):
             cortex = self.get_mcu_config('CORTEX')
             self.env_vars['CPU_FLAGS'] = self.get_mcu_config('CPU_FLAGS').split()
             build_info['MCU'] = cortex
-            print("MCU Flags: %s %s" % (cortex, self.env_vars['CPU_FLAGS']))
+            self.progress("MCU Flags: %s %s" % (cortex, self.env_vars['CPU_FLAGS']))
         elif self.mcu_series.startswith("STM32F1"):
             cortex = "cortex-m3"
             self.env_vars['CPU_FLAGS'] = ["-mcpu=%s" % cortex]
@@ -1188,13 +1312,13 @@ class ChibiOSHWDef(object):
 
         self.env_vars['CORTEX'] = cortex
 
-        if not args.bootloader:
+        if not self.is_bootloader_fw():
             if cortex == 'cortex-m4':
                 self.env_vars['CPU_FLAGS'].append('-DARM_MATH_CM4')
             elif cortex == 'cortex-m7':
                 self.env_vars['CPU_FLAGS'].append('-DARM_MATH_CM7')
 
-        if not self.mcu_series.startswith("STM32F1") and not args.bootloader:
+        if not self.mcu_series.startswith("STM32F1") and not self.is_bootloader_fw():
             self.env_vars['CPU_FLAGS'].append('-u_printf_float')
             build_info['ENV_UDEFS'] = "-DCHPRINTF_USE_FLOAT=1"
 
@@ -1202,40 +1326,23 @@ class ChibiOSHWDef(object):
         for v in build_info.keys():
             self.build_flags.append('%s=%s' % (v, build_info[v]))
 
+        heap_enabled = self.get_boolean_define('CH_CFG_USE_HEAP')
+
         # setup for bootloader build
-        if args.bootloader:
-            if self.get_config('FULL_CHIBIOS_BOOTLOADER', required=False, default=False):
-                # we got enough space to fit everything so we enable almost everything
-                f.write('''
+        if self.is_bootloader_fw():
+            f.write('''
 #define HAL_BOOTLOADER_BUILD TRUE
 #define HAL_USE_ADC FALSE
-#define HAL_USE_EXT FALSE
-#define HAL_USE_I2C FALSE
-#define HAL_USE_PWM FALSE
-#define HAL_NO_UARTDRIVER
-#ifndef CH_CFG_USE_DYNAMIC
-#define CH_CFG_USE_DYNAMIC FALSE
-#endif
-#define HAL_USE_EMPTY_STORAGE 1
-#ifndef HAL_STORAGE_SIZE
-#define HAL_STORAGE_SIZE 16384
-#endif
-''')
-            else:
-                f.write('''
-#define HAL_BOOTLOADER_BUILD TRUE
-#define HAL_USE_ADC FALSE
-#define HAL_USE_EXT FALSE
-#define HAL_NO_UARTDRIVER
 #define HAL_NO_PRINTF
-#define HAL_NO_CCM
 #define HAL_USE_I2C FALSE
 #define HAL_USE_PWM FALSE
 #define CH_DBG_ENABLE_STACK_CHECK FALSE
 // avoid timer and RCIN threads to save memory
 #define HAL_NO_TIMER_THREAD
 #define HAL_NO_RCOUT_THREAD
-#define HAL_NO_RCIN_THREAD
+#ifndef HAL_RCIN_THREAD_ENABLED
+#define HAL_RCIN_THREAD_ENABLED 0
+#endif
 #ifndef AP_HAL_SHARED_DMA_ENABLED
 #define AP_HAL_SHARED_DMA_ENABLED 0
 #endif
@@ -1254,7 +1361,9 @@ class ChibiOSHWDef(object):
 #ifndef CH_CFG_USE_MUTEXES
 #define CH_CFG_USE_MUTEXES FALSE
 #endif
+#ifndef CH_CFG_USE_EVENTS
 #define CH_CFG_USE_EVENTS FALSE
+#endif
 #define CH_CFG_USE_EVENTS_TIMEOUT FALSE
 #define CH_CFG_OPTIMIZE_SPEED FALSE
 #define HAL_USE_EMPTY_STORAGE 1
@@ -1262,13 +1371,20 @@ class ChibiOSHWDef(object):
 #define HAL_STORAGE_SIZE 16384
 #endif
 #define HAL_USE_RTC FALSE
-#define DISABLE_SERIAL_ESC_COMM TRUE
 #ifndef CH_CFG_USE_DYNAMIC
 #define CH_CFG_USE_DYNAMIC FALSE
 #endif
 #define STM32_FLASH_DISABLE_ISR 0
+#ifndef PAL_USE_CALLBACKS
+#define PAL_USE_CALLBACKS FALSE
+#endif
 ''')
-            if not self.env_vars['EXT_FLASH_SIZE_MB'] and not args.signed_fw:
+            # get bootloader flash space, if larger than 128k we can enable Heap
+            flash_size = self.get_config('FLASH_USE_MAX_KB', type=int, default=0)
+            if flash_size == 0:
+                flash_size = self.get_config('FLASH_SIZE_KB', type=int)
+            flash_length = min(flash_size, self.get_config('FLASH_BOOTLOADER_LOAD_KB', type=int))
+            if not self.env_vars['EXT_FLASH_SIZE_MB'] and not self.signed_fw and flash_length < 128:
                 f.write('''
 #ifndef CH_CFG_USE_MEMCORE
 #define CH_CFG_USE_MEMCORE FALSE
@@ -1280,13 +1396,21 @@ class ChibiOSHWDef(object):
 #define CH_CFG_USE_HEAP FALSE
 #endif
 ''')
+                if heap_enabled is None:
+                    heap_enabled = False
+        if heap_enabled is None:
+            # Match chconf.h when neither hwdef nor the bootloader defaults set CH_CFG_USE_HEAP.
+            heap_enabled = True
+        self.env_vars['CH_CFG_USE_HEAP'] = int(heap_enabled)
+        f.write('#define HAL_HEAP_ENABLED %u\n' % heap_enabled)
+
         if self.env_vars.get('ROMFS_UNCOMPRESSED', False):
             f.write('#define HAL_ROMFS_UNCOMPRESSED\n')
 
-        if not args.bootloader:
+        if not self.is_bootloader_fw():
             f.write('''#define STM32_DMA_REQUIRED TRUE\n\n''')
 
-        if args.bootloader:
+        if self.is_bootloader_fw():
             # do not enable flash protection in bootloader, even if hwdef
             # requests it:
             f.write('''
@@ -1364,7 +1488,7 @@ class ChibiOSHWDef(object):
         ext_flash_size = self.get_config('EXT_FLASH_SIZE_MB', default=0, type=int)
         int_flash_primary = self.get_config('INT_FLASH_PRIMARY', default=False, type=int)
 
-        if not args.bootloader:
+        if not self.is_bootloader_fw():
             flash_length = flash_size - (flash_reserve_start + flash_reserve_end)
             ext_flash_length = ext_flash_size * 1024 - (ext_flash_reserve_start + ext_flash_reserve_end)
         else:
@@ -1373,20 +1497,18 @@ class ChibiOSHWDef(object):
 
         self.env_vars['FLASH_TOTAL'] = flash_length * 1024
 
-        print("Generating ldscript.ld")
+        self.progress("Generating ldscript.ld")
         f = open(fname, 'w')
         ram0_start = ram_map[0][0]
         ram0_len = ram_map[0][1] * 1024
         if ext_flash_size > 32:
             self.error("We only support 24bit addressing over external flash")
 
-        if self.env_vars['APP_RAM_START'] is None:
-            # default to start of ram for shared ram
-            # possibly reserve some memory for app/bootloader comms
-            ram_reserve_start = self.get_ram_reserve_start()
+        ram_reserve_start, ram0_start_address = self.get_ram_reserve_start()
+        if ram_reserve_start > 0 and ram0_start_address == ram0_start:
             ram0_start += ram_reserve_start
             ram0_len -= ram_reserve_start
-        if ext_flash_length == 0 or args.bootloader:
+        if ext_flash_length == 0 or self.is_bootloader_fw():
             self.env_vars['HAS_EXTERNAL_FLASH_SECTIONS'] = 0
             f.write('''/* generated ldscript.ld */
 MEMORY
@@ -1426,10 +1548,10 @@ INCLUDE common.ld
 ''' % (ext_flash_base, ext_flash_length, instruction_ram_base, instruction_ram_length, ram0_start, ram0_len, ram1_start, ram1_len, ram2_start, ram2_len))  # noqa
         f.close()
 
-    def copy_common_linkerscript(self, outdir):
+    def copy_common_linkerscript(self, outpath):
         dirpath = os.path.dirname(os.path.realpath(__file__))
 
-        if args.bootloader:
+        if self.is_bootloader_fw():
             linker = 'common.ld'
         else:
             linker = self.get_mcu_config('LINKER_CONFIG')
@@ -1440,8 +1562,7 @@ INCLUDE common.ld
                 linker = 'common_mixf.ld'
             else:
                 linker = 'common_extf.ld'
-        shutil.copy(os.path.join(dirpath, "../common", linker),
-                    os.path.join(outdir, "common.ld"))
+        shutil.copy(os.path.join(dirpath, "../common", linker), outpath)
 
     def get_USB_IDs(self):
         '''return tuple of USB VID/PID'''
@@ -1467,10 +1588,10 @@ INCLUDE common.ld
         f.write('#define HAL_USB_STRING_MANUFACTURER %s\n' %
                 self.get_config("USB_STRING_MANUFACTURER", default="\"ArduPilot\""))
         default_product = "%BOARD%"
-        if args.bootloader:
+        if self.is_bootloader_fw():
             default_product += "-BL"
         product_string = self.get_config("USB_STRING_PRODUCT", default="\"%s\"" % default_product)
-        if args.bootloader and args.signed_fw:
+        if self.is_bootloader_fw() and self.signed_fw:
             product_string = product_string.replace("-BL", "-Secure-BL-v10")
         f.write('#define HAL_USB_STRING_PRODUCT %s\n' % product_string)
 
@@ -1513,7 +1634,7 @@ INCLUDE common.ld
                 % (devidx, name, self.spi_list.index(bus), int(devid[5:]), pal_line,
                    mode, lowspeed, highspeed))
             devlist.append('HAL_SPI_DEVICE%u' % devidx)
-        f.write('#define HAL_SPI_DEVICE_LIST %s\n\n' % ','.join(devlist))
+        self.write_device_table(f, 'spi devices', 'HAL_SPI_DEVICE_LIST', devlist)
         for dev in self.spidev:
             f.write("#define HAL_WITH_SPI_%s 1\n" % dev[0].upper().replace("-", "_"))
         f.write("\n")
@@ -1547,7 +1668,7 @@ INCLUDE common.ld
         devlist = []
         for dev in self.wspidev:
             if len(dev) != 6:
-                print("Badly formed WSPIDEV line %s" % dev)
+                self.progress("Badly formed WSPIDEV line %s" % dev)
             name = '"' + dev[0] + '"'
             bus = dev[1]
             mode = dev[2]
@@ -1566,7 +1687,7 @@ INCLUDE common.ld
                 '#define HAL_WSPI_DEVICE%-2u WSPIDesc(%-17s, %2u, WSPIDEV_%s, %7s, %2u, %2u)\n'
                 % (devidx, name, self.wspi_list.index(bus), mode, speed, int(size_pow2), int(ncs_clk_delay)))
             devlist.append('HAL_WSPI_DEVICE%u' % devidx)
-        f.write('#define HAL_WSPI_DEVICE_LIST %s\n\n' % ','.join(devlist))
+        self.write_device_table(f, "wspi devices", "HAL_WSPI_DEVICE_LIST", devlist)
         for dev in self.wspidev:
             f.write("#define HAL_HAS_WSPI_%s 1\n" % dev[0].upper().replace("-", "_"))
             if dev[1].startswith('QUADSPI'):
@@ -1580,7 +1701,7 @@ INCLUDE common.ld
         # only the bootloader must run the hal lld (and QSPI clock) otherwise it is not possible to
         # bootstrap into external flash
         for t in list(self.bytype.keys()) + list(self.alttype.keys()):
-            if (t.startswith('QUADSPI') or t.startswith('OCTOSPI')) and not args.bootloader:
+            if (t.startswith('QUADSPI') or t.startswith('OCTOSPI')) and not self.is_bootloader_fw():
                 f.write('#define HAL_XIP_ENABLED TRUE\n')
 
         if len(self.wspidev) == 0:
@@ -1588,7 +1709,7 @@ INCLUDE common.ld
             return
 
         for t in list(self.bytype.keys()) + list(self.alttype.keys()):
-            print(t)
+            self.progress(t)
             if t.startswith('QUADSPI') or t.startswith('OCTOSPI'):
                 self.wspi_list.append(t)
 
@@ -1615,139 +1736,6 @@ INCLUDE common.ld
 #endif
 ''')
 
-    def parse_spi_device(self, dev):
-        '''parse a SPI:xxx device item'''
-        a = dev.split(':')
-        if len(a) != 2:
-            self.error("Bad SPI device: %s" % dev)
-        return 'hal.spi->get_device("%s")' % a[1]
-
-    def parse_i2c_device(self, dev):
-        '''parse a I2C:xxx:xxx device item'''
-        a = dev.split(':')
-        if len(a) != 3:
-            self.error("Bad I2C device: %s" % dev)
-        busaddr = int(a[2], base=0)
-        if a[1] == 'ALL_EXTERNAL':
-            return ('FOREACH_I2C_EXTERNAL(b)', 'GET_I2C_DEVICE(b,0x%02x)' % (busaddr))
-        elif a[1] == 'ALL_INTERNAL':
-            return ('FOREACH_I2C_INTERNAL(b)', 'GET_I2C_DEVICE(b,0x%02x)' % (busaddr))
-        elif a[1] == 'ALL':
-            return ('FOREACH_I2C(b)', 'GET_I2C_DEVICE(b,0x%02x)' % (busaddr))
-        busnum = int(a[1])
-        return ('', 'GET_I2C_DEVICE(%u,0x%02x)' % (busnum, busaddr))
-
-    def seen_str(self, dev):
-        '''return string representation of device for checking for duplicates'''
-        ret = dev[:2]
-        if dev[-1].startswith("BOARD_MATCH("):
-            ret.append(dev[-1])
-        return str(ret)
-
-    def write_IMU_config(self, f):
-        '''write IMU config defines'''
-        devlist = []
-        wrapper = ''
-        seen = set()
-        for dev in self.imu_list:
-            if self.seen_str(dev) in seen:
-                self.error("Duplicate IMU: %s" % self.seen_str(dev))
-            seen.add(self.seen_str(dev))
-            driver = dev[0]
-            # get instance number if mentioned
-            instance = -1
-            aux_devid = -1
-            if dev[-1].startswith("INSTANCE:"):
-                instance = int(dev[-1][9:])
-                dev = dev[:-1]
-            if dev[-1].startswith("AUX:"):
-                aux_devid = int(dev[-1][4:])
-                dev = dev[:-1]
-            for i in range(1, len(dev)):
-                if dev[i].startswith("SPI:"):
-                    dev[i] = self.parse_spi_device(dev[i])
-                elif dev[i].startswith("I2C:"):
-                    (wrapper, dev[i]) = self.parse_i2c_device(dev[i])
-            n = len(devlist)+1
-            devlist.append('HAL_INS_PROBE%u' % n)
-            if aux_devid != -1:
-                f.write('#define HAL_INS_PROBE%u %s ADD_BACKEND_AUX(AP_InertialSensor_%s::probe(*this,%s),%d)\n' %
-                        (n, wrapper, driver, ','.join(dev[1:]), aux_devid))
-            elif instance != -1:
-                f.write('#define HAL_INS_PROBE%u %s ADD_BACKEND_INSTANCE(AP_InertialSensor_%s::probe(*this,%s),%d)\n' %
-                        (n, wrapper, driver, ','.join(dev[1:]), instance))
-            elif dev[-1].startswith("BOARD_MATCH("):
-                f.write(
-                    '#define HAL_INS_PROBE%u %s ADD_BACKEND_BOARD_MATCH(%s, AP_InertialSensor_%s::probe(*this,%s))\n'
-                    % (n, wrapper, dev[-1], driver, ','.join(dev[1:-1])))
-            else:
-                f.write(
-                    '#define HAL_INS_PROBE%u %s ADD_BACKEND(AP_InertialSensor_%s::probe(*this,%s))\n'
-                    % (n, wrapper, driver, ','.join(dev[1:])))
-        if len(devlist) > 0:
-            if len(devlist) < 3:
-                f.write('#define INS_MAX_INSTANCES %u\n' % len(devlist))
-            f.write('#define HAL_INS_PROBE_LIST %s\n\n' % ';'.join(devlist))
-
-    def write_MAG_config(self, f):
-        '''write MAG config defines'''
-        devlist = []
-        seen = set()
-        for dev in self.compass_list:
-            if self.seen_str(dev) in seen:
-                self.error("Duplicate MAG: %s" % self.seen_str(dev))
-            seen.add(self.seen_str(dev))
-            driver = dev[0]
-            probe = 'probe'
-            wrapper = ''
-            a = driver.split(':')
-            driver = a[0]
-            if len(a) > 1 and a[1].startswith('probe'):
-                probe = a[1]
-            for i in range(1, len(dev)):
-                if dev[i].startswith("SPI:"):
-                    dev[i] = self.parse_spi_device(dev[i])
-                elif dev[i].startswith("I2C:"):
-                    (wrapper, dev[i]) = self.parse_i2c_device(dev[i])
-            n = len(devlist)+1
-            devlist.append('HAL_MAG_PROBE%u' % n)
-            f.write(
-                '#define HAL_MAG_PROBE%u %s ADD_BACKEND(DRIVER_%s, AP_Compass_%s::%s(%s))\n'
-                % (n, wrapper, driver, driver, probe, ','.join(dev[1:])))
-        if len(devlist) > 0:
-            f.write('#define HAL_MAG_PROBE_LIST %s\n\n' % ';'.join(devlist))
-
-    def write_BARO_config(self, f):
-        '''write barometer config defines'''
-        devlist = []
-        seen = set()
-        for dev in self.baro_list:
-            if self.seen_str(dev) in seen:
-                self.error("Duplicate BARO: %s" % self.seen_str(dev))
-            seen.add(self.seen_str(dev))
-            driver = dev[0]
-            probe = 'probe'
-            wrapper = ''
-            a = driver.split(':')
-            driver = a[0]
-            if len(a) > 1 and a[1].startswith('probe'):
-                probe = a[1]
-            for i in range(1, len(dev)):
-                if dev[i].startswith("SPI:"):
-                    dev[i] = self.parse_spi_device(dev[i])
-                elif dev[i].startswith("I2C:"):
-                    (wrapper, dev[i]) = self.parse_i2c_device(dev[i])
-                    if dev[i].startswith('hal.i2c_mgr'):
-                        dev[i] = 'std::move(%s)' % dev[i]
-            n = len(devlist)+1
-            devlist.append('HAL_BARO_PROBE%u' % n)
-            args = ['*this'] + dev[1:]
-            f.write(
-                '#define HAL_BARO_PROBE%u %s ADD_BACKEND(AP_Baro_%s::%s(%s))\n'
-                % (n, wrapper, driver, probe, ','.join(args)))
-        if len(devlist) > 0:
-            f.write('#define HAL_BARO_PROBE_LIST %s\n\n' % ';'.join(devlist))
-
     def write_AIRSPEED_config(self, f):
         '''write airspeed config defines'''
         devlist = []
@@ -1766,8 +1754,6 @@ INCLUDE common.ld
                     dev[i] = self.parse_spi_device(dev[i])
                 elif dev[i].startswith("I2C:"):
                     (wrapper, dev[i]) = self.parse_i2c_device(dev[i])
-                    if dev[i].startswith('hal.i2c_mgr'):
-                        dev[i] = 'std::move(%s)' % dev[i]
             n = len(devlist)+1
             devlist.append('HAL_AIRSPEED_PROBE%u' % n)
             args = ['*this', str(idx)] + dev[1:]
@@ -1777,6 +1763,34 @@ INCLUDE common.ld
             idx += 1
         if len(devlist) > 0:
             f.write('#define HAL_AIRSPEED_PROBE_LIST %s\n\n' % ';'.join(devlist))
+
+    def write_DATAFLASH_config(self, f):
+        '''write dataflash config defines'''
+        # DATAFLASH block|littlefs:<w25nxx|jedec_nor>
+        seen = set()
+        for dev in self.dataflash_list:
+            if not self.has_dataflash_spi():
+                self.error("Missing DATAFLASH device: %s" % self.seen_str(dev))
+            if self.seen_str(dev) in seen:
+                self.error("Duplicate DATAFLASH: %s" % self.seen_str(dev))
+            seen.add(self.seen_str(dev))
+            a = dev[0].split(':')
+            if a[0].startswith('block'):
+                if len(a) > 1 and a[1].startswith('w25nxx'):
+                    f.write('#define HAL_LOGGING_DATAFLASH_DRIVER AP_Logger_W25NXX\n')
+                elif len(a) > 1 and a[1].startswith('jedec_nor'):
+                    f.write('#define HAL_LOGGING_DATAFLASH_DRIVER AP_Logger_Flash_JEDEC\n')
+                f.write('#define HAL_LOGGING_DATAFLASH_ENABLED TRUE\n')
+            elif a[0].startswith('littlefs'):
+                f.write('#define USE_POSIX\n')
+                f.write('#define HAL_OS_LITTLEFS_IO TRUE\n')
+                f.write('#define HAL_OS_POSIX_IO TRUE\n')
+                if len(a) > 1 and a[1].startswith('w25nxx'):
+                    f.write('#define AP_FILESYSTEM_LITTLEFS_FLASH_TYPE AP_FILESYSTEM_FLASH_W25NXX\n')
+                elif len(a) > 1 and a[1].startswith('jedec_nor'):
+                    f.write('#define AP_FILESYSTEM_LITTLEFS_FLASH_TYPE AP_FILESYSTEM_FLASH_JEDEC_NOR\n')
+                self.build_flags.append('USE_FATFS=no')
+                self.env_vars['WITH_LITTLEFS'] = "1"
 
     def write_board_validate_macro(self, f):
         '''write board validation macro'''
@@ -1814,76 +1828,68 @@ INCLUDE common.ld
             return default
         return p.extra_value(name, type=str, default=default)
 
-    def get_UART_ORDER(self):
-        '''get UART_ORDER from SERIAL_ORDER option'''
-        if self.get_config('UART_ORDER', required=False, aslist=True) is not None:
-            self.error('Please convert UART_ORDER to SERIAL_ORDER')
-        serial_order = self.get_config('SERIAL_ORDER', required=False, aslist=True)
-        if serial_order is None:
-            return None
-        if args.bootloader:
-            # in bootloader SERIAL_ORDER is treated the same as UART_ORDER
-            return serial_order
-        map = [0, 3, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-        while len(serial_order) < 4:
-            serial_order += ['EMPTY']
-        uart_order = []
-        for i in range(len(serial_order)):
-            uart_order.append(serial_order[map[i]])
-            self.uart_serial_num[serial_order[i]] = i
-        return uart_order
-
     def write_UART_config(self, f):
         '''write UART config defines'''
-        uart_list = self.get_UART_ORDER()
-        if uart_list is None:
+        serial_list = self.get_config('SERIAL_ORDER', required=False, aslist=True)
+        hide_iomcu_uart = False
+        if 'IOMCU_UART' in self.config:
+            hide_iomcu_uart = self.config['IOMCU_UART'][0] not in serial_list
+
+        if 'IOMCU_UART' in self.config and self.config['IOMCU_UART'][0] not in serial_list:
+            serial_list.append(self.config['IOMCU_UART'][0])
+        if serial_list is None:
             return
+        while len(serial_list) < 3: # enough ports for CrashCatcher UART discovery
+            serial_list += ['EMPTY']
         f.write('\n// UART configuration\n')
 
         # write out which serial ports we actually have
-        idx = 0
         nports = 0
-        serial_order = self.get_config('SERIAL_ORDER', required=False, aslist=True)
-        for serial in serial_order:
+        for idx, serial in enumerate(serial_list):
+            if hide_iomcu_uart and self.config['IOMCU_UART'][0] == serial:
+                # IOMCU UART is not to be displayed in the serial parameters
+                f.write('#define HAL_HAVE_SERIAL%u 1\n' % idx)
+                f.write('#define HAL_HAVE_SERIAL%u_PARAMS 0\n' % idx)
+                continue
             if serial == 'EMPTY':
                 f.write('#define HAL_HAVE_SERIAL%u 0\n' % idx)
             else:
                 f.write('#define HAL_HAVE_SERIAL%u 1\n' % idx)
+                f.write('#define HAL_HAVE_SERIAL%u_PARAMS 1\n' % idx)
                 nports = nports + 1
-            idx += 1
         f.write('#define HAL_NUM_SERIAL_PORTS %u\n' % nports)
 
         # write out driver declarations for HAL_ChibOS_Class.cpp
-        devnames = "ABCDEFGHIJ"
         sdev = 0
-        idx = 0
-        for dev in uart_list:
+        for idx, dev in enumerate(serial_list):
             if dev == 'EMPTY':
-                f.write('#define HAL_UART%s_DRIVER Empty::UARTDriver uart%sDriver\n' %
-                        (devnames[idx], devnames[idx]))
+                f.write('#define HAL_SERIAL%s_DRIVER Empty::UARTDriver serial%sDriver\n' %
+                        (idx, idx))
                 sdev += 1
             else:
                 f.write(
-                    '#define HAL_UART%s_DRIVER ChibiOS::UARTDriver uart%sDriver(%u)\n'
-                    % (devnames[idx], devnames[idx], sdev))
+                    '#define HAL_SERIAL%s_DRIVER ChibiOS::UARTDriver serial%sDriver(%u)\n'
+                    % (idx, idx, sdev))
                 sdev += 1
-            idx += 1
-        for idx in range(len(uart_list), len(devnames)):
-            f.write('#define HAL_UART%s_DRIVER Empty::UARTDriver uart%sDriver\n' %
-                    (devnames[idx], devnames[idx]))
+        for idx in range(len(serial_list), 10):
+            f.write('#define HAL_SERIAL%s_DRIVER Empty::UARTDriver serial%sDriver\n' %
+                    (idx, idx))
 
         if 'IOMCU_UART' in self.config:
             if 'io_firmware.bin' not in self.romfs:
                 self.error("Need io_firmware.bin in ROMFS for IOMCU")
 
-            f.write('#define HAL_WITH_IO_MCU 1\n')
-            idx = len(uart_list)
-            f.write('#define HAL_UART_IOMCU_IDX %u\n' % idx)
-            f.write(
-                '#define HAL_UART_IO_DRIVER ChibiOS::UARTDriver uart_io(HAL_UART_IOMCU_IDX)\n'
-            )
-            uart_list.append(self.config['IOMCU_UART'][0])
-            f.write('#define HAL_HAVE_SERVO_VOLTAGE 1\n') # make the assumption that IO gurantees servo monitoring
+            self.write_defaulting_define(f, 'HAL_WITH_IO_MCU', 1)
+
+            if self.config['IOMCU_UART'][0]:
+                # get index of serial port in serial_list
+                index = serial_list.index(self.config['IOMCU_UART'][0])
+                f.write('#define HAL_UART_IOMCU_IDX %u\n' % int(index))
+                f.write(
+                    '#define HAL_UART_IO_DRIVER constexpr ChibiOS::UARTDriver &uart_io = serial%sDriver;\n' % (index)
+                )
+
+            f.write('#define HAL_HAVE_SERVO_VOLTAGE 1\n') # make the assumption that IO guarantees servo monitoring
             # all IOMCU capable boards have SBUS out
             f.write('#define AP_FEATURE_SBUS_OUT 1\n')
         else:
@@ -1894,20 +1900,16 @@ INCLUDE common.ld
         OTG2_index = None
         devlist = []
         have_rts_cts = False
-        crash_uart = None
-
-        # write config for CrashCatcher UART
-        if not uart_list[0].startswith('OTG') and not uart_list[0].startswith('EMPTY'):
-            crash_uart = uart_list[0]
-        elif not uart_list[2].startswith('OTG') and not uart_list[2].startswith('EMPTY'):
-            crash_uart = uart_list[2]
-
-        if crash_uart is not None and self.get_config('FLASH_SIZE_KB', type=int) >= 2048:
-            f.write('#define HAL_CRASH_SERIAL_PORT %s\n' % crash_uart)
-            f.write('#define IRQ_DISABLE_HAL_CRASH_SERIAL_PORT() nvicDisableVector(STM32_%s_NUMBER)\n' % crash_uart)
-            f.write('#define RCC_RESET_HAL_CRASH_SERIAL_PORT() rccReset%s(); rccEnable%s(true)\n' % (crash_uart, crash_uart))
-            f.write('#define HAL_CRASH_SERIAL_PORT_CLOCK STM32_%sCLK\n' % crash_uart)
-        for dev in uart_list:
+        have_low_noise = False
+        # check if we have a UART with a low noise RX pin
+        for num, dev in enumerate(serial_list):
+            if not dev.startswith('UART') and not dev.startswith('USART'):
+                continue
+            rx_port = dev + '_RX'
+            if rx_port in self.bylabel and self.bylabel[rx_port].has_extra('LOW_NOISE'):
+                have_low_noise = True
+                break
+        for num, dev in enumerate(serial_list):
             if dev.startswith('UART'):
                 n = int(dev[4:])
             elif dev.startswith('USART'):
@@ -1918,24 +1920,35 @@ INCLUDE common.ld
                 devlist.append('{}')
                 continue
             else:
-                self.error("Invalid element %s in UART_ORDER" % dev)
+                self.error("Invalid element %s in SERIAL_ORDER" % dev)
             devlist.append('HAL_%s_CONFIG' % dev)
             tx_line = self.make_line(dev + '_TX')
             rx_line = self.make_line(dev + '_RX')
-            rts_line = self.make_line(dev + '_RTS')
+            rts_line_name = dev + '_RTS'
+            rts_line = self.make_line(rts_line_name)
             cts_line = self.make_line(dev + '_CTS')
+            if cts_line == "0":
+                cts_line = self.make_line(dev + '_CTS_GPIO')
             if rts_line != "0":
                 have_rts_cts = True
-                f.write('#define HAL_HAVE_RTSCTS_SERIAL%u\n' % self.uart_serial_num[dev])
+                f.write('#define HAL_HAVE_RTSCTS_SERIAL%u\n' % num)
 
             if dev.startswith('OTG2'):
                 f.write(
-                    '#define HAL_%s_CONFIG {(BaseSequentialStream*) &SDU2, 2, true, false, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}\n' % dev)  # noqa
-                OTG2_index = uart_list.index(dev)
+                    '#define HAL_%s_CONFIG {(BaseSequentialStream*) &SDU2, 2, true, false, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, UINT8_MAX,' % dev)  # noqa
+                if have_low_noise:
+                    f.write('false}\n')
+                else:
+                    f.write('}\n')
+                OTG2_index = serial_list.index(dev)
                 self.dual_USB_enabled = True
             elif dev.startswith('OTG'):
                 f.write(
-                    '#define HAL_%s_CONFIG {(BaseSequentialStream*) &SDU1, 1, true, false, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}\n' % dev)  # noqa
+                    '#define HAL_%s_CONFIG {(BaseSequentialStream*) &SDU1, 1, true, false, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, UINT8_MAX,' % dev)  # noqa
+                if have_low_noise:
+                    f.write('false}\n')
+                else:
+                    f.write('}\n')
             else:
                 need_uart_driver = True
                 f.write(
@@ -1951,7 +1964,39 @@ INCLUDE common.ld
                 f.write("%d, " % self.get_gpio_bylabel(dev + "_RXINV"))
                 f.write("%s, " % self.get_extra_bylabel(dev + "_RXINV", "POL", "0"))
                 f.write("%d, " % self.get_gpio_bylabel(dev + "_TXINV"))
-                f.write("%s, 0}\n" % self.get_extra_bylabel(dev + "_TXINV", "POL", "0"))
+                f.write("%s, " % self.get_extra_bylabel(dev + "_TXINV", "POL", "0"))
+
+                # USB endpoint ID, not used
+                f.write("0, ")
+
+                # Find and add RTS alt function number if available
+                def get_RTS_alt_function():
+                    # Typically we do software RTS control, so there is
+                    # no requirement for the pin to have valid UART
+                    # RTS alternative function
+                    # If it does this enables hardware flow control for RS-485
+                    lib = self.get_mcu_lib(self.mcu_type)
+                    if (rts_line == "0") or (rts_line_name not in self.bylabel) or not hasattr(lib, "AltFunction_map"):
+                        # No pin, 0 is a valid alt function, use UINT8_MAX for invalid
+                        return "UINT8_MAX"
+
+                    pin = self.bylabel[rts_line_name]
+                    if rts_line_name.startswith(self.af_label_prefixes):
+                        s = pin.portpin + ":" + rts_line_name
+                        if s not in lib.AltFunction_map:
+                            return "UINT8_MAX"
+                        return lib.AltFunction_map[s]
+                if have_low_noise:
+                    low_noise = 'false'
+                    rx_port = dev + '_RX'
+                    if rx_port in self.bylabel and self.bylabel[rx_port].has_extra('LOW_NOISE'):
+                        low_noise = 'true'
+                    f.write("%s, %s}\n" % (get_RTS_alt_function(), low_noise))
+                else:
+                    f.write("%s}\n" % get_RTS_alt_function())
+
+        if have_low_noise:
+            f.write('#define HAL_HAVE_LOW_NOISE_UART 1\n')
         if have_rts_cts:
             f.write('#define AP_FEATURE_RTSCTS 1\n')
         if OTG2_index is not None:
@@ -1968,44 +2013,42 @@ INCLUDE common.ld
 #endif
 ''' % (OTG2_index, OTG2_index))
 
-        f.write('#define HAL_UART_DEVICE_LIST %s\n\n' % ','.join(devlist))
-        if not need_uart_driver and not args.bootloader:
+        self.write_device_table(f, "serial devices", "HAL_SERIAL_DEVICE_LIST", devlist)
+        if not need_uart_driver and not self.is_bootloader_fw():
             f.write('''
 #ifndef HAL_USE_SERIAL
 #define HAL_USE_SERIAL HAL_USE_SERIAL_USB
 #endif
 ''')
-        num_uarts = len(devlist)
-        if 'IOMCU_UART' in self.config:
-            num_uarts -= 1
-        if num_uarts > 10:
-            self.error("Exceeded max num UARTs of 10 (%u)" % num_uarts)
-        f.write('#define HAL_UART_NUM_SERIAL_PORTS %u\n' % num_uarts)
+        num_ports = len(devlist)
+        if num_ports > 10:
+            self.error("Exceeded max num SERIALs of 10 (%u)" % num_ports)
+        f.write('#define HAL_UART_NUM_SERIAL_PORTS %u\n' % num_ports)
 
     def write_UART_config_bootloader(self, f):
         '''write UART config defines'''
-        uart_list = self.get_UART_ORDER()
-        if uart_list is None:
+        serial_list = self.get_config('SERIAL_ORDER', required=False, aslist=True)
+        if serial_list is None:
             return
         f.write('\n// UART configuration\n')
         devlist = []
-        have_uart = False
+        have_serial = False
         OTG2_index = None
-        for u in uart_list:
-            if u.startswith('OTG2'):
+        for s in serial_list:
+            if s.startswith('OTG2'):
                 devlist.append('(BaseChannel *)&SDU2')
-                OTG2_index = uart_list.index(u)
-            elif u.startswith('OTG'):
+                OTG2_index = serial_list.index(s)
+            elif s.startswith('OTG'):
                 devlist.append('(BaseChannel *)&SDU1')
             else:
-                unum = int(u[-1])
-                devlist.append('(BaseChannel *)&SD%u' % unum)
-                have_uart = True
+                snum = int(s[-1])
+                devlist.append('(BaseChannel *)&SD%u' % snum)
+                have_serial = True
         if len(devlist) > 0:
             f.write('#define BOOTLOADER_DEV_LIST %s\n' % ','.join(devlist))
         if OTG2_index is not None:
             f.write('#define HAL_OTG2_UART_INDEX %d\n' % OTG2_index)
-        if not have_uart:
+        if not have_serial:
             f.write('''
 #ifndef HAL_USE_SERIAL
 #define HAL_USE_SERIAL FALSE
@@ -2015,7 +2058,7 @@ INCLUDE common.ld
     def write_I2C_config(self, f):
         '''write I2C config defines'''
         if not self.have_type_prefix('I2C'):
-            print("No I2C peripherals")
+            self.progress("No I2C peripherals")
             f.write('''
 #ifndef HAL_USE_I2C
 #define HAL_USE_I2C FALSE
@@ -2031,6 +2074,7 @@ INCLUDE common.ld
         devlist = []
 
         # write out config structures
+        uses_i2cv4 = self.mcu_uses_I2Cv4()
         for dev in i2c_list:
             if not dev.startswith('I2C') or dev[3] not in "1234":
                 self.error("Bad I2C_ORDER element %s" % dev)
@@ -2038,15 +2082,28 @@ INCLUDE common.ld
             devlist.append('HAL_I2C%u_CONFIG' % n)
             sda_line = self.make_line('I2C%u_SDA' % n)
             scl_line = self.make_line('I2C%u_SCL' % n)
-            f.write('''
+            if uses_i2cv4:
+                # I2Cv4 (STM32G0/G4/C0/U0/U3/H5/L4+) uses a single DMA
+                # channel for both TX and RX on each I2C peripheral
+                f.write('''
+#if defined(STM32_I2C_I2C%u_DMA_CHANNEL)
+#define HAL_I2C%u_CONFIG { &I2CD%u, %u, STM32_I2C_I2C%u_DMA_CHANNEL, SHARED_DMA_NONE, %s, %s }
+#else
+#define HAL_I2C%u_CONFIG { &I2CD%u, %u, SHARED_DMA_NONE, SHARED_DMA_NONE, %s, %s }
+#endif
+'''
+                        % (n, n, n, n, n, scl_line, sda_line, n, n, n, scl_line, sda_line))
+            else:
+                f.write('''
 #if defined(STM32_I2C_I2C%u_RX_DMA_STREAM) && defined(STM32_I2C_I2C%u_TX_DMA_STREAM)
 #define HAL_I2C%u_CONFIG { &I2CD%u, %u, STM32_I2C_I2C%u_RX_DMA_STREAM, STM32_I2C_I2C%u_TX_DMA_STREAM, %s, %s }
 #else
 #define HAL_I2C%u_CONFIG { &I2CD%u, %u, SHARED_DMA_NONE, SHARED_DMA_NONE, %s, %s }
 #endif
 '''
-                    % (n, n, n, n, n, n, n, scl_line, sda_line, n, n, n, scl_line, sda_line))
-        f.write('\n#define HAL_I2C_DEVICE_LIST %s\n\n' % ','.join(devlist))
+                        % (n, n, n, n, n, n, n, scl_line, sda_line, n, n, n, scl_line, sda_line))
+        f.write('\n')
+        self.write_device_table(f, "i2c devices", "HAL_I2C_DEVICE_LIST", devlist)
 
     def parse_timer(self, str):
         '''parse timer channel string, i.e TIM8_CH2N'''
@@ -2067,6 +2124,7 @@ INCLUDE common.ld
         rc_in_int = None
         alarm = None
         bidir = None
+        up_shared = None
         pwm_out = []
         # start with the ordered list from the dma resolver
         pwm_timers = ordered_timers
@@ -2084,12 +2142,14 @@ INCLUDE common.ld
                         pwm_out.append(p)
                     if p.has_extra('BIDIR'):
                         bidir = p
+                    if p.has_extra('UP_SHARED'):
+                        up_shared = p
                     if p.type not in pwm_timers:
                         pwm_timers.append(p.type)
 
         f.write('#define HAL_PWM_COUNT %u\n' % len(pwm_out))
         if not pwm_out and not alarm:
-            print("No PWM output defined")
+            self.progress("No PWM output defined")
             f.write('''
 #ifndef HAL_USE_PWM
 #define HAL_USE_PWM FALSE
@@ -2170,6 +2230,10 @@ INCLUDE common.ld
         f.write('// PWM timer config\n')
         if bidir is not None:
             f.write('#define HAL_WITH_BIDIR_DSHOT\n')
+        if up_shared is not None:
+            f.write('#define HAL_TIM_UP_SHARED\n')
+            for t in self.shared_up:
+                f.write('#define HAL_%s_SHARED true\n' % t)
         for t in pwm_timers:
             n = int(t[3:])
             f.write('#define STM32_PWM_USE_TIM%u TRUE\n' % n)
@@ -2225,13 +2289,19 @@ INCLUDE common.ld
 # define HAL_IC%u_CH%u_DMA_CONFIG false, 0, 0
 #endif
 ''' % (n, i, n, i, n, i, n, i, n, i, n, i)
-                hal_icu_cfg += '},  \\'
+                if up_shared is not None:
+                    hal_icu_cfg += '}, HAL_TIM%u_UP_SHARED, \\' % n
+                else:
+                    hal_icu_cfg += '}, \\'
 
             f.write('''#if defined(STM32_TIM_TIM%u_UP_DMA_STREAM) && defined(STM32_TIM_TIM%u_UP_DMA_CHAN)
 # define HAL_PWM%u_DMA_CONFIG true, STM32_TIM_TIM%u_UP_DMA_STREAM, STM32_TIM_TIM%u_UP_DMA_CHAN
 #else
 # define HAL_PWM%u_DMA_CONFIG false, 0, 0
 #endif\n%s''' % (n, n, n, n, n, n, hal_icu_def))
+            f.write('''#if !defined(HAL_TIM%u_UP_SHARED)
+#define HAL_TIM%u_UP_SHARED false
+#endif\n''' % (n, n))
             f.write('''#define HAL_PWM_GROUP%u { %s, \\
         {%u, %u, %u, %u}, \\
         /* Group Initial Config */ \\
@@ -2264,7 +2334,24 @@ INCLUDE common.ld
         '''write ADC config defines'''
         f.write('// ADC config\n')
         adc_chans = [[], [], []]
-        analogset = {252, 253, 254} # reserved values for VSENSE, VREF and VBAT in H7
+        analogset = set()
+
+        # If MCU monitoring is enabled add pins (from H7 reference manual)
+        defines = self.get_mcu_config('DEFINES', False)
+        mcu_monitoring = defines and defines.get('HAL_WITH_MCU_MONITORING') == '1'
+        if mcu_monitoring:
+            # VBAT4
+            adc_chans[2].append((17, 252, "1", "H7 Internal VBAT4", ""))
+            analogset.add(252)
+
+            # VSENSE
+            adc_chans[2].append((18, 253, "1", "H7 Internal VSENSE", ""))
+            analogset.add(253)
+
+            # VREFINT
+            adc_chans[2].append((19, 254, "1", "H7 Internal VREFINT", ""))
+            analogset.add(254)
+
         for label in self.bylabel:
             p = self.bylabel[label]
             if not p.type.startswith('ADC'):
@@ -2322,13 +2409,17 @@ INCLUDE common.ld
         if vdd[-1] == 'U':
             vdd = vdd[:-1]
         vdd = float(vdd) * 0.01
-        f.write('#define HAL_ANALOG_PINS \\\n')
-        for (chan, analog, scale, label, portpin) in adc_chans[0]:
-            scale_str = '%.2f/4096' % vdd
-            if scale is not None and scale != '1':
-                scale_str = scale + '*' + scale_str
-            f.write('{ %2u, %2u, %12s }, /* %s %s */ \\\n' %
-                    (chan, analog, scale_str,  portpin, label))
+        if len(adc_chans[0]) > 0:
+            f.write('#define HAL_ANALOG_PINS \\\n')
+            for (chan, analog, scale, label, portpin) in adc_chans[0]:
+                scale_str = '%.2f/4096' % vdd
+                if scale is not None and scale != '1':
+                    scale_str = scale + '*' + scale_str
+                f.write('{ %2u, %2u, %12s }, /* %s %s */ \\\n' %
+                        (chan, analog, scale_str,  portpin, label))
+        else:
+            f.write('#define STM32_ADC_USE_ADC12 FALSE\n')
+
         f.write('\n\n')
         if len(adc_chans[1]) > 0:
             f.write('#define STM32_ADC_SAMPLES_SIZE 32\n')
@@ -2360,6 +2451,8 @@ INCLUDE common.ld
         gpioset = set()
         for label in self.bylabel:
             p = self.bylabel[label]
+            if 'SPI' in label and ('RX' in label or 'TX' in label):
+                continue
             gpio = p.extra_value('GPIO', type=int)
             if gpio is None:
                 continue
@@ -2391,17 +2484,18 @@ INCLUDE common.ld
                 gpioset.add(gpio)
                 port = p.port
                 pin = p.pin
-                # aux config disabled by defualt
+                # aux config disabled by default
                 gpios.append((gpio, pwm, port, pin, p, 'false'))
         gpios = sorted(gpios)
         for (gpio, pwm, port, pin, p, enabled) in gpios:
             f.write('#define HAL_GPIO_LINE_GPIO%u PAL_LINE(GPIO%s,%uU)\n' % (gpio, port, pin))
-        f.write('#define HAL_GPIO_PINS { \\\n')
-        for (gpio, pwm, port, pin, p, enabled) in gpios:
-            f.write('{ %3u, %s, %2u, PAL_LINE(GPIO%s,%uU)}, /* %s */ \\\n' %
-                    (gpio, enabled, pwm, port, pin, p))
-        # and write #defines for use by config code
-        f.write('}\n\n')
+        if len(gpios) > 0:
+            f.write('#define HAL_GPIO_PINS { \\\n')
+            for (gpio, pwm, port, pin, p, enabled) in gpios:
+                f.write('{ %3u, %s, %2u, PAL_LINE(GPIO%s,%uU)}, /* %s */ \\\n' %
+                        (gpio, enabled, pwm, port, pin, p))
+            # and write #defines for use by config code
+            f.write('}\n\n')
         f.write('// full pin define list\n')
         last_label = None
         for label in sorted(list(set(self.bylabel.keys()))):
@@ -2419,7 +2513,11 @@ INCLUDE common.ld
         # always embed a bootloader if it is available
         this_dir = os.path.realpath(__file__)
         rootdir = os.path.relpath(os.path.join(this_dir, "../../../../.."))
-        hwdef_dirname = os.path.basename(os.path.dirname(args.hwdef[0]))
+        hwdef_dirname = os.path.basename(os.path.dirname(self.hwdef[0]))
+        # allow reusing of bootloader from different build:
+        use_bootloader_from_board = self.get_config('USE_BOOTLOADER_FROM_BOARD', default=None, required=False)
+        if use_bootloader_from_board is not None:
+            hwdef_dirname = use_bootloader_from_board
         bootloader_filename = "%s_bl.bin" % (hwdef_dirname,)
         bootloader_path = os.path.join(rootdir,
                                        "Tools",
@@ -2441,20 +2539,15 @@ INCLUDE common.ld
 
         bp = self.bootloader_path()
         if not os.path.exists(bp):
-            self.error("Bootloader (%s) does not exist and AP_BOOTLOADER_FLASHING_ENABLED" %
-                       (bp,))
+            self.error('''Bootloader (%s) does not exist and AP_BOOTLOADER_FLASHING_ENABLED
+Please run: Tools/scripts/build_bootloaders.py %s
+''' %
+                       (bp, os.path.basename(os.path.dirname(self.hwdef[0]))))
 
         bp = os.path.realpath(bp)
 
         self.romfs["bootloader.bin"] = bp
         f.write("#define AP_BOOTLOADER_FLASHING_ENABLED 1\n")
-
-    def write_ROMFS(self, outdir):
-        '''create ROMFS embedded header'''
-        romfs_list = []
-        for k in self.romfs.keys():
-            romfs_list.append((k, self.romfs[k]))
-        self.env_vars['ROMFS_FILES'] = romfs_list
 
     def setup_apj_IDs(self):
         '''setup the APJ board IDs'''
@@ -2520,38 +2613,19 @@ INCLUDE common.ld
         f.write('}\n\n')
 
     def write_all_lines(self, hwdat):
-        f = open(hwdat, 'w')
-        f.write('\n'.join(self.all_lines))
-        f.close()
-        if not self.is_periph_fw():
+        super(ChibiOSHWDef, self).write_all_lines(hwdat)
+
+        if not self.is_periph_fw() and not os.getenv("NO_ROMFS_HWDEF", False):
             self.romfs["hwdef.dat"] = hwdat
 
-    def write_hwdef_header(self, outfilename):
+    def write_hwdef_header_content(self, f):
         '''write hwdef header file'''
-        print("Writing hwdef setup in %s" % outfilename)
-        tmpfile = outfilename + ".tmp"
-        f = open(tmpfile, 'w')
-
-        f.write('''/*
- generated hardware definitions from hwdef.dat - DO NOT EDIT
-*/
-
-#pragma once
-
-#ifndef TRUE
-#define TRUE 1
-#endif
-
-#ifndef FALSE
-#define FALSE 0
-#endif
-
-#define MHZ (1000U*1000U)
+        f.write('''#define MHZ (1000U*1000U)
 #define KHZ (1000U)
 
 ''')
 
-        if args.signed_fw:
+        if self.signed_fw:
             f.write('''
 #define AP_SIGNED_FIRMWARE 1
 ''')
@@ -2583,10 +2657,23 @@ INCLUDE common.ld
         self.write_MAG_config(f)
         self.write_BARO_config(f)
         self.write_AIRSPEED_config(f)
+        self.write_DATAFLASH_config(f)
         self.write_board_validate_macro(f)
         self.write_check_firmware(f)
 
+        if self.have_defaults_file:
+            f.write('''
+#ifndef AP_FILESYSTEM_ROMFS_ENABLED
+#define AP_FILESYSTEM_ROMFS_ENABLED 1
+#endif
+''')
+
         self.write_peripheral_enable(f)
+
+        if self.processed_defaults_filepath:
+            self.write_define(f, 'AP_PARAM_DEFAULTS_FILE_PARSING_ENABLED', 1)
+        else:
+            self.write_define(f, 'AP_PARAM_DEFAULTS_FILE_PARSING_ENABLED', 0)
 
         if self.mcu_series.startswith("STM32H7"):
             # add in ADC3 on H7 to get MCU temperature and reference voltage
@@ -2601,10 +2688,11 @@ INCLUDE common.ld
                 self.mcu_type,
                 dma_exclude=self.get_dma_exclude(self.periph_list),
                 dma_priority=self.get_config('DMA_PRIORITY', default='TIM* SPI*', spaces=True),
-                dma_noshare=self.dma_noshare
+                dma_noshare=self.dma_noshare,
+                quiet=self.quiet,
             )
 
-        if not args.bootloader:
+        if not self.is_bootloader_fw():
             self.write_PWM_config(f, ordered_timers)
             self.write_I2C_config(f)
             self.write_UART_config(f)
@@ -2615,9 +2703,6 @@ INCLUDE common.ld
         self.write_USB_config(f)
 
         self.embed_bootloader(f)
-
-        if len(self.romfs) > 0:
-            f.write('#define HAL_HAVE_AP_ROMFS_EMBEDDED_H 1\n')
 
         if self.mcu_series.startswith('STM32F1'):
             f.write('''
@@ -2717,24 +2802,10 @@ INCLUDE common.ld
         self.add_iomcu_firmware_defaults(f)
         self.add_normal_firmware_defaults(f)
 
-        f.close()
-        # see if we ended up with the same file, on an unnecessary reconfigure
-        try:
-            if filecmp.cmp(outfilename, tmpfile):
-                print("No change in hwdef.h")
-                os.unlink(tmpfile)
-                return
-        except Exception:
-            pass
-        try:
-            os.unlink(outfilename)
-        except Exception:
-            pass
-        os.rename(tmpfile, outfilename)
-
     def build_peripheral_list(self):
         '''build a list of peripherals for DMA resolver to work on'''
         peripherals = []
+        self.shared_up = []
         done = set()
         prefixes = ['SPI', 'USART', 'UART', 'I2C']
         periph_pins = self.allpins[:]
@@ -2750,6 +2821,13 @@ INCLUDE common.ld
                 continue
             for prefix in prefixes:
                 if type.startswith(prefix):
+                    if prefix == 'I2C' and self.mcu_uses_I2Cv4():
+                        # I2Cv4 uses a single DMA channel per I2C peripheral
+                        # shared between TX and RX, so request DMA using the
+                        # plain peripheral name (no _RX/_TX suffix)
+                        if type not in peripherals:
+                            peripherals.append(type)
+                        break
                     ptx = type + "_TX"
                     prx = type + "_RX"
                     if prefix in ['SPI', 'I2C']:
@@ -2785,6 +2863,8 @@ INCLUDE common.ld
                     (_, _, compl) = self.parse_timer(ch_label)
                     if ch_label not in peripherals and p.has_extra('BIDIR') and not compl:
                         peripherals.append(ch_label)
+                    if label not in self.shared_up and p.has_extra('UP_SHARED') and not compl:
+                        self.shared_up.append(label)
             done.add(type)
         return peripherals
 
@@ -2814,105 +2894,73 @@ INCLUDE common.ld
                                     (defaults_filepath, include_filepath))
         return ret
 
-    def write_processed_defaults_file(self, filepath):
+    def write_processed_defaults_file(self):
         # see if board has a defaults.parm file or a --default-parameters file was specified
-        defaults_filename = os.path.join(os.path.dirname(args.hwdef[0]), 'defaults.parm')
-        defaults_path = os.path.join(os.path.dirname(args.hwdef[0]), args.params)
+        defaults_filename = os.path.join(os.path.dirname(self.hwdef[0]), 'defaults.parm')
+        defaults_path = os.path.join(os.path.dirname(self.hwdef[0]), self.default_params_filepath)
 
         defaults_abspath = None
         if os.path.exists(defaults_path):
             defaults_abspath = os.path.abspath(self.default_params_filepath)
-            print("Default parameters path from command line: %s" % self.default_params_filepath)
+            self.progress("Default parameters path from command line: %s" % self.default_params_filepath)
         elif os.path.exists(defaults_filename):
             defaults_abspath = os.path.abspath(defaults_filename)
-            print("Default parameters path from hwdef: %s" % defaults_filename)
+            self.progress("Default parameters path from hwdef: %s" % defaults_filename)
 
         if defaults_abspath is None:
-            print("No default parameter file found")
-            return
+            self.progress("No default parameter file found")
+            return None
 
         content = self.get_processed_defaults_file(defaults_abspath)
 
+        filepath = self.get_output_path("processed_defaults.parm")
         with open(filepath, "w") as processed_defaults_fh:
             processed_defaults_fh.write(content)
 
-        self.env_vars['DEFAULT_PARAMETERS'] = filepath
+        return filepath
 
-    def write_env_py(self, filename):
-        '''write out env.py for environment variables to control the build process'''
-        # CHIBIOS_BUILD_FLAGS is passed to the ChibiOS makefile
-        self.env_vars['CHIBIOS_BUILD_FLAGS'] = ' '.join(self.build_flags)
-        pickle.dump(self.env_vars, open(filename, "wb"))
-
-    def romfs_add(self, romfs_filename, filename):
-        '''add a file to ROMFS'''
-        self.romfs[romfs_filename] = filename
-
-    def romfs_wildcard(self, pattern):
-        '''add a set of files to ROMFS by wildcard'''
-        base_path = os.path.join(os.path.dirname(__file__), '..', '..', '..', '..')
-        (pattern_dir, pattern) = os.path.split(pattern)
-        for f in os.listdir(os.path.join(base_path, pattern_dir)):
-            if fnmatch.fnmatch(f, pattern):
-                self.romfs[f] = os.path.join(pattern_dir, f)
-
-    def romfs_add_dir(self, subdirs):
-        '''add a filesystem directory to ROMFS'''
-        for dirname in subdirs:
-            romfs_dir = os.path.join(os.path.dirname(args.hwdef[0]), dirname)
-            if not args.bootloader and os.path.exists(romfs_dir):
-                for root, d, files in os.walk(romfs_dir):
-                    for f in files:
-                        if fnmatch.fnmatch(f, '*~'):
-                            # skip editor backup files
-                            continue
-                        fullpath = os.path.join(root, f)
-                        relpath = os.path.normpath(os.path.join(dirname, os.path.relpath(root, romfs_dir), f))
-                        self.romfs[relpath] = fullpath
+    def romfs_add_dir(self, subdirs, relative_to_base=False):
+        '''add a filesystem directory to ROMFS; on ChibiOS skipped silently for
+        bootloader builds (which call this anyway for some reason - see FIXME).
+        Everything else is handled by the base class implementation.'''
+        if self.is_bootloader_fw():
+            # FIXME: why were we called?!
+            return
+        super(ChibiOSHWDef, self).romfs_add_dir(subdirs, relative_to_base=relative_to_base)
 
     def valid_type(self, ptype, label):
         '''check type of a pin line is valid'''
-        patterns = [
-            r'INPUT', r'OUTPUT', r'TIM\d+', r'USART\d+', r'UART\d+', r'ADC\d+',
-            r'SPI\d+', r'OTG\d+', r'SWD', r'CAN\d?', r'I2C\d+', r'CS',
-            r'SDMMC\d+', r'SDIO', r'QUADSPI\d', r'OCTOSPI\d', r'ETH\d', r'RCC',
-        ]
-        matches = False
-        for p in patterns:
-            if re.match(p, ptype):
-                matches = True
-                break
-        if not matches:
+        if not self.VALID_PIN_TYPE_RE.match(ptype):
             return False
         # special checks for common errors
-        m1 = re.match(r'TIM(\d+)', ptype)
-        m2 = re.match(r'TIM(\d+)_CH\d+', label)
+        m1 = self.TIM_TYPE_RE.match(ptype)
+        m2 = self.TIM_LABEL_RE.match(label)
         if (m1 and not m2) or (m2 and not m1) or (m1 and m1.group(1) != m2.group(1)):
             '''timer numbers need to match'''
             return False
-        m1 = re.match(r'CAN(\d+)', ptype)
-        m2 = re.match(r'CAN(\d+)_(RX|TX)', label)
+        m1 = self.CAN_TYPE_RE.match(ptype)
+        m2 = self.CAN_LABEL_RE.match(label)
         if (m1 and not m2) or (m2 and not m1) or (m1 and m1.group(1) != m2.group(1)):
             '''CAN numbers need to match'''
             return False
-        if ptype == 'OUTPUT' and re.match(r'US?ART\d+_(TXINV|RXINV)', label):
+        if ptype == 'OUTPUT' and self.UART_INV_LABEL_RE.match(label):
             return True
-        m1 = re.match(r'USART(\d+)', ptype)
-        m2 = re.match(r'USART(\d+)_(RX|TX|CTS|RTS)', label)
+        m1 = self.USART_TYPE_RE.match(ptype)
+        m2 = self.USART_LABEL_RE.match(label)
         if (m1 and not m2) or (m2 and not m1) or (m1 and m1.group(1) != m2.group(1)):
             '''usart numbers need to match'''
             return False
-        m1 = re.match(r'UART(\d+)', ptype)
-        m2 = re.match(r'UART(\d+)_(RX|TX|CTS|RTS)', label)
+        m1 = self.UART_TYPE_RE.match(ptype)
+        m2 = self.UART_LABEL_RE.match(label)
         if (m1 and not m2) or (m2 and not m1) or (m1 and m1.group(1) != m2.group(1)):
             '''uart numbers need to match'''
             return False
         return True
 
-    def process_line(self, line):
+    def process_line(self, line, depth):
         '''process one line of pin definition file'''
         self.all_lines.append(line)
-        a = shlex.split(line, posix=False)
+        a = self.split_line(line, posix=False)
         # keep all config lines for later use
         self.alllines.append(line)
 
@@ -2986,85 +3034,57 @@ INCLUDE common.ld
             self.wspidev.append(a[1:])
         elif a[0] == 'OSPIDEV':
             self.wspidev.append(a[1:])
-        elif a[0] == 'IMU':
-            self.imu_list.append(a[1:])
-        elif a[0] == 'COMPASS':
-            self.compass_list.append(a[1:])
-        elif a[0] == 'BARO':
-            self.baro_list.append(a[1:])
+        elif a[0] == 'DATAFLASH':
+            self.dataflash_list.append(a[1:])
         elif a[0] == 'AIRSPEED':
             self.airspeed_list.append(a[1:])
-        elif a[0] == 'ROMFS':
-            self.romfs_add(a[1], a[2])
-        elif a[0] == 'ROMFS_WILDCARD':
-            self.romfs_wildcard(a[1])
-        elif a[0] == 'undef':
-            for u in a[1:]:
-                print("Removing %s" % u)
-                self.config.pop(u, '')
-                self.bytype.pop(u, '')
-                self.bylabel.pop(u, '')
-                self.alttype.pop(u, '')
-                self.altlabel.pop(u, '')
-                self.intdefines.pop(u, '')
-                for dev in self.spidev:
-                    if u == dev[0]:
-                        self.spidev.remove(dev)
-                # also remove all occurences of defines in previous lines if any
-                for line in self.alllines[:]:
-                    if line.startswith('define') and u == line.split()[1] or line.startswith('STM32_') and u == line.split()[0]:  # noqa
-                        self.alllines.remove(line)
-                newpins = []
-                for pin in self.allpins:
-                    if pin.type == u or pin.label == u or pin.portpin == u:
-                        if pin.label is not None:
-                            self.bylabel.pop(pin.label, '')
-                        self.portmap[pin.port][pin.pin] = self.generic_pin(pin.port, pin.pin, None, 'INPUT', [], self.mcu_type, self.mcu_series, self.get_ADC1_chan, self.get_ADC2_chan, self.get_ADC3_chan, self.af_labels)  # noqa
-                        continue
-                    newpins.append(pin)
-                self.allpins = newpins
-                if u == 'IMU':
-                    self.imu_list = []
-                if u == 'COMPASS':
-                    self.compass_list = []
-                if u == 'BARO':
-                    self.baro_list = []
-                if u == 'AIRSPEED':
-                    self.airspeed_list = []
-        elif a[0] == 'env':
-            print("Adding environment %s" % ' '.join(a[1:]))
-            if len(a[1:]) < 2:
-                self.error("Bad env line for %s" % a[0])
-            name = a[1]
-            value = ' '.join(a[2:])
-            if name == 'AP_PERIPH' and value != "1":
-                raise ValueError("AP_PERIPH may only have value 1")
-            if name == 'APP_RAM_START':
-                value = int(value, 0)
-            self.env_vars[name] = value
+        else:
+            super(ChibiOSHWDef, self).process_line(line, depth, a)
 
-    def process_file(self, filename):
-        '''process a hwdef.dat file'''
-        try:
-            f = open(filename, "r")
-        except Exception:
-            self.error("Unable to open file %s" % filename)
-        for line in f.readlines():
-            line = line.split('#')[0] # ensure we discard the comments
-            line = line.strip()
-            if len(line) == 0 or line[0] == '#':
-                continue
-            a = shlex.split(line)
-            if a[0] == "include" and len(a) > 1:
-                include_file = a[1]
-                if include_file[0] != '/':
-                    dir = os.path.dirname(filename)
-                    include_file = os.path.normpath(
-                        os.path.join(dir, include_file))
-                print("Including %s" % include_file)
-                self.process_file(include_file)
-            else:
-                self.process_line(line)
+    def process_line_undef(self, line, depth, a):
+        for u in a[1:]:
+            self.progress("Removing %s" % u)
+            self.bytype.pop(u, '')
+            self.bylabel.pop(u, '')
+            # remove alt config definitions
+            for alt in sorted(self.altmap.keys()):
+                for pp in sorted(self.altmap[alt].keys()):
+                    p = self.altmap[alt][pp]
+                    if p.portpin == u:
+                        del self.altmap[alt][pp]
+                        if p.label in self.altlabel.keys():
+                            del self.altlabel[p.label]
+            self.alttype.pop(u, '')
+            for dev in self.spidev:
+                if u == dev[0]:
+                    self.spidev.remove(dev)
+            # also remove all occurrences of defines in previous lines if any
+            for line in self.alllines[:]:
+                if line.startswith('STM32_') and u == line.split()[0]:
+                    self.alllines.remove(line)
+            newpins = []
+            for pin in self.allpins:
+                if pin.type == u or pin.label == u or pin.portpin == u:
+                    if pin.label is not None:
+                        self.bylabel.pop(pin.label, '')
+                    self.portmap[pin.port][pin.pin] = self.generic_pin(pin.port, pin.pin, None, 'INPUT', [], self.mcu_type, self.mcu_series, self.get_ADC1_chan, self.get_ADC2_chan, self.get_ADC3_chan, self.af_labels)  # noqa
+                    continue
+                newpins.append(pin)
+            self.allpins = newpins
+            if u == 'DATAFLASH':
+                self.dataflash_list = []
+            if u == 'AIRSPEED':
+                self.airspeed_list = []
+
+        super(ChibiOSHWDef, self).process_line_undef(line, depth, a)
+
+    def process_line_env(self, line, depth, a):
+        name = a[1]
+        value = ' '.join(a[2:])
+        if name == 'AP_PERIPH' and value != "1":
+            raise ValueError("AP_PERIPH may only have value 1")
+
+        super(ChibiOSHWDef, self).process_line_env(line, depth, a)
 
     def add_apperiph_defaults(self, f):
         '''add default defines for peripherals'''
@@ -3075,7 +3095,7 @@ INCLUDE common.ld
         self.add_firmware_defaults_from_file(f, "defaults_periph.h", "AP_Periph")
 
     def is_bootloader_fw(self):
-        return args.bootloader
+        return self.bootloader
 
     def add_bootloader_defaults(self, f):
         '''add default defines for peripherals'''
@@ -3085,7 +3105,7 @@ INCLUDE common.ld
         self.add_firmware_defaults_from_file(f, "defaults_bootloader.h", "bootloader")
 
     def add_firmware_defaults_from_file(self, f, filename, description):
-        print("Setting up as %s" % description)
+        self.progress("Setting up as %s" % description)
 
         dirpath = os.path.dirname(os.path.realpath(__file__))
         filepath = os.path.join(dirpath, filename)
@@ -3100,7 +3120,7 @@ INCLUDE common.ld
 ''' % (description, content, description))
 
     def is_io_fw(self):
-        return int(self.env_vars.get('IOMCU_FW', 0)) != 0
+        return self.get_config('IOMCU_FW', default=0, required=False, type=int) != 0
 
     def add_iomcu_firmware_defaults(self, f):
         '''add default defines IO firmwares'''
@@ -3110,7 +3130,40 @@ INCLUDE common.ld
 
         self.add_firmware_defaults_from_file(f, "defaults_iofirmware.h", "IOMCU Firmware")
 
+    def is_periph_fw_unprocessed_file(self, hwdef, includer=None):
+        '''helper/recursion function for is_periph_fw_unprocessed'''
+        if not os.path.exists(hwdef):
+            raise ChibiOSHWDefIncludeNotFoundException(
+                os.path.normpath(hwdef),
+                os.path.normpath(includer)
+            )
+        with open(hwdef, "r") as f:
+            content = f.read()
+            if 'AP_PERIPH' in content:
+                return True
+            # process any include lines:
+            for m in re.finditer(r"^include\s+([^\s]*)", content, re.MULTILINE):
+                include_path = os.path.join(os.path.dirname(hwdef), m.group(1))
+                if self.is_periph_fw_unprocessed_file(include_path, includer=hwdef):
+                    return True
+
+    def is_periph_fw_unprocessed(self):
+        '''it takes ~2 seconds to process all hwdefs.  This is a shortcut to
+        make things much faster in the case we are filtering boards to
+        just peripherals.  Note that this parsing is very coarse -
+        AP_PERIPH could be in a comment or part of a define
+        (e.g. AP_PERIPH_GPS_SUPPORT), for example, and this method
+        will still return True.  Also can't "undef" AP_PERIPH - if we
+        ever see the string we return true.
+        '''
+        for xhwdef in self.hwdef:
+            if self.is_periph_fw_unprocessed_file(xhwdef):
+                return True
+        return False
+
     def is_periph_fw(self):
+        if not self.processed_hwdefs:
+            raise ValueError("Need to process_hwdefs() first")
         return int(self.env_vars.get('AP_PERIPH', 0)) != 0
 
     def is_normal_fw(self):
@@ -3132,43 +3185,119 @@ INCLUDE common.ld
 
         self.add_firmware_defaults_from_file(f, "defaults_normal.h", "normal")
 
-    def run(self):
+    def write_default_parameters(self):
+        '''handle default parameters'''
 
+        if self.is_bootloader_fw():
+            return
+
+        if self.is_io_fw():
+            return
+
+        self.processed_defaults_filepath = self.write_processed_defaults_file()
+        if not self.processed_defaults_filepath:
+            return
+
+        if self.get_config('FORCE_APJ_DEFAULT_PARAMETERS', default=False):
+            # set env variable so that post-processing in waf uses
+            # apj-tool to append parameters to image:
+            if os.path.exists(self.processed_defaults_filepath):
+                self.env_vars['DEFAULT_PARAMETERS'] = self.processed_defaults_filepath
+            return
+
+        self.romfs_add('defaults.parm', self.processed_defaults_filepath)
+        self.have_defaults_file = True
+
+    def get_stale_defines(self):
+        '''returns a map with a stale define and a comment as to what to do about it'''
+        ret = super().get_stale_defines()
+        ret.update({
+            'HAL_NO_RCIN_THREAD': 'HAL_NO_RCIN_THREAD is no longer used; try "define HAL_RCIN_THREAD_ENABLED 0"',
+            'HAL_NO_MONITOR_THREAD': 'HAL_NO_MONITOR_THREAD is no longer used; try "define HAL_MONITOR_THREAD_ENABLED 0"',
+            'HAL_NO_GPIO_IRQ': 'HAL_NO_GPIO_IRQ is no longer used; remove it from your hwdef',
+            'DISABLE_SERIAL_ESC_COMM': 'DISABLE_SERIAL_ESC_COMM is no longer used; try "define HAL_SERIAL_ESC_COMM_ENABLED 1"',
+        })
+        return ret
+
+    def setup_usb_mass_storage(self):
+        '''setup USB mass storage support'''
+        flash_size = self.get_config('FLASH_SIZE_KB', type=int)
+        ext_flash_size = self.get_config('EXT_FLASH_SIZE_MB', default=0, type=int)
+        program_size_limit = self.intdefines.get(
+            'HAL_PROGRAM_SIZE_LIMIT_KB', flash_size + ext_flash_size * 1024)
+        mcu_defines = self.get_mcu_config('DEFINES', False) or {}
+        fastboot_enabled = self.intdefines.get(
+            'AP_FASTBOOT_ENABLED', int(mcu_defines.get('AP_FASTBOOT_ENABLED', 1))) == 1
+        default_mass_storage = (self.is_normal_fw() and
+                                program_size_limit >= 2048 and fastboot_enabled)
+        mass_storage_option = self.mass_storage_option
+        if mass_storage_option is None:
+            mass_storage_option = self.intdefines.get('AP_REBOOT_MASS_STORAGE_ENABLED')
+        mass_storage_requested = (default_mass_storage if mass_storage_option is None else
+                                  bool(mass_storage_option))
+        supported_mcu = self.mcu_series.startswith(('STM32F4', 'STM32F7', 'STM32H7'))
+        have_sdcard = (not self.dataflash_list and
+                       (self.have_type_prefix('SDIO') or self.have_type_prefix('SDMMC') or
+                        self.has_sdcard_spi()))
+        have_usb = 'OTG1' in self.bytype
+        self.usb_mass_storage_enabled = (self.is_normal_fw() and mass_storage_requested and
+                                         supported_mcu and fastboot_enabled and have_sdcard and have_usb)
+        if mass_storage_option is not None and mass_storage_option > 0 and not self.usb_mass_storage_enabled:
+            self.error('USB mass storage unavailable (requires normal STM32F4/F7/H7 firmware, '
+                       'persistent reboot state, USB and microSD)')
+        if mass_storage_option is None and default_mass_storage and not self.usb_mass_storage_enabled:
+            self.progress('USB mass storage unavailable (requires STM32F4/F7/H7, USB and microSD)')
+
+    def run(self):
         # process input file
-        for fname in self.hwdef:
-            self.process_file(fname)
+        self.process_hwdefs()
+
+        self.validate_periph_defines()
+        # after validate_periph_defines(), which checks the board's own
+        # defines only, as it did before build options were applied
+        self.apply_build_option_defines()
 
         if "MCU" not in self.config:
             self.error("Missing MCU type in config")
 
         self.mcu_type = self.get_config('MCU', 1)
-        print("Setup for MCU %s" % self.mcu_type)
+        self.progress("Setup for MCU %s" % self.mcu_type)
+
+        self.setup_usb_mass_storage()
+
+        # put USE_BOOTLOADER_FROM_BOARD into the environment so the
+        # build process can use it when generating hex files:
+        use_bootloader_from_board = self.get_config('USE_BOOTLOADER_FROM_BOARD', default=None, required=False)
+        if use_bootloader_from_board is not None:
+            self.env_vars['USE_BOOTLOADER_FROM_BOARD'] = use_bootloader_from_board
 
         # build a list for peripherals for DMA resolver
         self.periph_list = self.build_peripheral_list()
 
+        # write out a default parameters file, decide how to use it:
+        self.write_default_parameters()
+
         # write out hw.dat for ROMFS
-        self.write_all_lines(os.path.join(self.outdir, "hw.dat"))
+        self.write_all_lines(self.get_output_path("hw.dat"))
 
-        # write out hwdef.h
-        self.write_hwdef_header(os.path.join(self.outdir, "hwdef.h"))
-
-        # write out ldscript.ld
-        self.write_ldscript(os.path.join(self.outdir, "ldscript.ld"))
-
+        # Add ROMFS directories
         self.romfs_add_dir(['scripts'])
         self.romfs_add_dir(['param'])
 
-        self.write_ROMFS(self.outdir)
+        # write out hwdef.h
+        self.write_hwdef_header(self.get_output_path("hwdef.h"))
+
+        # write out ldscript.ld
+        self.write_ldscript(self.get_output_path("ldscript.ld"))
+
+        self.write_ROMFS()
 
         # copy the shared linker script into the build directory; it must
         # exist in the same directory as the ldscript.ld file we generate.
-        self.copy_common_linkerscript(self.outdir)
+        self.copy_common_linkerscript(self.get_output_path("common.ld"))
 
-        if not args.bootloader:
-            self.write_processed_defaults_file(os.path.join(self.outdir, "processed_defaults.parm"))
-
-        self.write_env_py(os.path.join(self.outdir, "env.py"))
+        # CHIBIOS_BUILD_FLAGS is passed to the ChibiOS makefile
+        self.env_vars['CHIBIOS_BUILD_FLAGS'] = ' '.join(self.build_flags)
 
 
 if __name__ == '__main__':
@@ -3184,6 +3313,8 @@ if __name__ == '__main__':
         'hwdef', type=str, nargs='+', default=None, help='hardware definition file')
     parser.add_argument(
         '--params', type=str, default=None, help='user default params path')
+    parser.add_argument(
+        '--quiet', action='store_true', default=False, help='quiet running')
 
     args = parser.parse_args()
 
@@ -3192,6 +3323,7 @@ if __name__ == '__main__':
         bootloader=args.bootloader,
         signed_fw=args.signed_fw,
         hwdef=args.hwdef,
-        default_params_filepath=args.params
+        default_params_filepath=args.params,
+        quiet=args.quiet,
     )
     c.run()

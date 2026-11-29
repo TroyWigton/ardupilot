@@ -6,6 +6,9 @@
 #include <AP_Vehicle/AP_Vehicle.h>
 #include <AP_OpticalFlow/AP_OpticalFlow.h>
 #include <AP_WheelEncoder/AP_WheelEncoder.h>
+#include <AP_Vehicle/AP_Vehicle_Type.h>
+#include <AP_NavEKF3/AP_NavEKF3_feature.h>
+#include <AP_NavEKF/AP_Nav_Common.h>
 
 #if APM_BUILD_TYPE(APM_BUILD_Replay)
 #include <AP_NavEKF2/AP_NavEKF2.h>
@@ -37,17 +40,23 @@ void AP_DAL::start_frame(AP_DAL::FrameType frametype)
     _last_imu_time_us = imu_us;
 
     // we force write all msgs when logging starts
+#if HAL_LOGGING_ENABLED
     bool logging = AP::logger().logging_started() && AP::logger().allow_start_ekf();
     if (logging && !logging_started) {
         force_write = true;
     }
     logging_started = logging;
+#endif
 
     end_frame();
 
     _RFRF.frame_types = uint8_t(frametype);
-    
+
+#if AP_VEHICLE_ENABLED
     _RFRH.time_flying_ms = AP::vehicle()->get_time_flying_ms();
+#else
+    _RFRH.time_flying_ms = 0;
+#endif
     _RFRH.time_us = AP_HAL::micros64();
     WRITE_REPLAY_BLOCK(RFRH, _RFRH);
 
@@ -58,23 +67,27 @@ void AP_DAL::start_frame(AP_DAL::FrameType frametype)
     _RFRN.lat = _home.lat;
     _RFRN.lng = _home.lng;
     _RFRN.alt = _home.alt;
+    // EAS2TAS is essentially a sensor input to the EKFs, so it is
+    // deliberately taken from the barometer's atmosphere model
+    // rather than the AHRS, lest a state estimator's output be fed
+    // back into the EKFs as an input:
     _RFRN.EAS2TAS = AP::baro().get_EAS2TAS();
     _RFRN.vehicle_class = (uint8_t)ahrs.get_vehicle_class();
     _RFRN.fly_forward = ahrs.get_fly_forward();
     _RFRN.takeoff_expected = ahrs.get_takeoff_expected();
     _RFRN.touchdown_expected = ahrs.get_touchdown_expected();
-    _RFRN.ahrs_airspeed_sensor_enabled = ahrs.airspeed_sensor_enabled(ahrs.get_active_airspeed_index());
+    _RFRN.vehicle_landed = ahrs.get_vehicle_landed();
     _RFRN.available_memory = hal.util->available_memory();
     _RFRN.ahrs_trim = ahrs.get_trim();
 #if AP_OPTICALFLOW_ENABLED
     _RFRN.opticalflow_enabled = AP::opticalflow() && AP::opticalflow()->enabled();
 #endif
     _RFRN.wheelencoder_enabled = AP::wheelencoder() && (AP::wheelencoder()->num_sensors() > 0);
-    _RFRN.ekf_type = ahrs.get_ekf_type();
+    _RFRN.ekf_type = int8_t(ahrs.configured_ekf_type());
     WRITE_REPLAY_BLOCK_IFCHANGED(RFRN, _RFRN, old);
 
     // update body conversion
-    _rotation_vehicle_body_to_autopilot_body = ahrs.get_rotation_vehicle_body_to_autopilot_body();
+    _quat_vehicle_body_to_autopilot_body = ahrs.get_quat_vehicle_body_to_autopilot_body();
 
     _ins.start_frame();
     _baro.start_frame();
@@ -83,9 +96,11 @@ void AP_DAL::start_frame(AP_DAL::FrameType frametype)
     if (_airspeed) {
         _airspeed->start_frame();
     }
+#if AP_RANGEFINDER_ENABLED
     if (_rangefinder) {
         _rangefinder->start_frame();
     }
+#endif
 #if AP_BEACON_ENABLED
     if (_beacon) {
         _beacon->start_frame();
@@ -127,29 +142,30 @@ void AP_DAL::init_sensors(void)
       at the time we startup the EKF
      */
 
+#if AP_RANGEFINDER_ENABLED
     auto *rng = AP::rangefinder();
     if (rng && rng->num_sensors() > 0) {
-        alloc_failed |= (_rangefinder = new AP_DAL_RangeFinder) == nullptr;
+        alloc_failed |= (_rangefinder = NEW_NOTHROW AP_DAL_RangeFinder) == nullptr;
     }
+#endif
 
 #if AP_AIRSPEED_ENABLED
-    auto *aspeed = AP::airspeed();
-    if (aspeed != nullptr && aspeed->get_num_sensors() > 0) {
-        alloc_failed |= (_airspeed = new AP_DAL_Airspeed) == nullptr;
+    if (AP::airspeed().get_num_sensors() > 0) {
+        alloc_failed |= (_airspeed = NEW_NOTHROW AP_DAL_Airspeed) == nullptr;
     }
 #endif
 
 #if AP_BEACON_ENABLED
     auto *bcn = AP::beacon();
     if (bcn != nullptr && bcn->enabled()) {
-        alloc_failed |= (_beacon = new AP_DAL_Beacon) == nullptr;
+        alloc_failed |= (_beacon = NEW_NOTHROW AP_DAL_Beacon) == nullptr;
     }
 #endif
 
 #if HAL_VISUALODOM_ENABLED
     auto *vodom = AP::visualodom();
     if (vodom != nullptr && vodom->enabled()) {
-        alloc_failed |= (_visualodom = new AP_DAL_VisualOdom) == nullptr;
+        alloc_failed |= (_visualodom = NEW_NOTHROW AP_DAL_VisualOdom) == nullptr;
     }
 #endif
 
@@ -184,6 +200,7 @@ void AP_DAL::log_event2(AP_DAL::Event event)
 void AP_DAL::log_SetOriginLLH2(const Location &loc)
 {
 #if !APM_BUILD_TYPE(APM_BUILD_AP_DAL_Standalone) && !APM_BUILD_TYPE(APM_BUILD_Replay)
+    end_frame();
     struct log_RSO2 pkt{
         lat            : loc.lat,
         lng            : loc.lng,
@@ -218,6 +235,7 @@ void AP_DAL::log_event3(AP_DAL::Event event)
 void AP_DAL::log_SetOriginLLH3(const Location &loc)
 {
 #if !APM_BUILD_TYPE(APM_BUILD_AP_DAL_Standalone) && !APM_BUILD_TYPE(APM_BUILD_Replay)
+    end_frame();
     struct log_RSO3 pkt{
         lat            : loc.lat,
         lng            : loc.lng,
@@ -260,9 +278,13 @@ int AP_DAL::snprintf(char* str, size_t size, const char *format, ...) const
     return res;
 }
 
-void *AP_DAL::malloc_type(size_t size, Memory_Type mem_type) const
+void *AP_DAL::malloc_type(size_t size, MemoryType mem_type) const
 {
     return hal.util->malloc_type(size, AP_HAL::Util::Memory_Type(mem_type));
+}
+void AP_DAL::free_type(void *ptr, size_t size, MemoryType mem_type) const
+{
+    return hal.util->free_type(ptr, size, AP_HAL::Util::Memory_Type(mem_type));
 }
 
 // map core number for replay
@@ -275,6 +297,7 @@ uint8_t AP_DAL::logging_core(uint8_t c) const
 #endif
 }
 
+#if HAL_LOGGING_ENABLED
 // write out a DAL log message. If old_msg is non-null, then
 // only write if the content has changed
 void AP_DAL::WriteLogMessage(enum LogMessages msg_type, void *msg, const void *old_msg, uint8_t msg_size)
@@ -296,6 +319,7 @@ void AP_DAL::WriteLogMessage(enum LogMessages msg_type, void *msg, const void *o
         _end = 0;
     }
 }
+#endif
 
 /*
   check if we are low on CPU for this core. This needs to capture the
@@ -322,7 +346,7 @@ bool AP_DAL::ekf_low_time_remaining(EKFType etype, uint8_t core)
 }
 
 // log optical flow data
-void AP_DAL::writeOptFlowMeas(const uint8_t rawFlowQuality, const Vector2f &rawFlowRates, const Vector2f &rawGyroRates, const uint32_t msecFlowMeas, const Vector3f &posOffset, float heightOverride)
+void AP_DAL::writeOptFlowMeas(const uint8_t rawFlowQuality, const Vector2f &rawFlowRates, const Vector2f &rawGyroRates, const uint32_t msecFlowMeas, const Vector3f &posOffset, float heightOverride, float altMin)
 {
     end_frame();
 
@@ -333,6 +357,7 @@ void AP_DAL::writeOptFlowMeas(const uint8_t rawFlowQuality, const Vector2f &rawF
     _ROFH.msecFlowMeas = msecFlowMeas;
     _ROFH.posOffset = posOffset;
     _ROFH.heightOverride = heightOverride;
+    _ROFH.altMin = altMin;
     WRITE_REPLAY_BLOCK_IFCHANGED(ROFH, _ROFH, old);
 }
 
@@ -401,7 +426,21 @@ void AP_DAL::writeBodyFrameOdom(float quality, const Vector3f &delPos, const Vec
     _RBOH.delAng = delAng;
     _RBOH.delTime = delTime;
     _RBOH.timeStamp_ms = timeStamp_ms;
+    _RBOH.posOffset = posOffset;
+    _RBOH.delay_ms = delay_ms;
     WRITE_REPLAY_BLOCK_IFCHANGED(RBOH, _RBOH, old);
+}
+
+// Write terrain altitude (derived from SRTM) in meters above the origin
+void AP_DAL::writeTerrainData(float alt_m)
+{
+#if EK3_FEATURE_OPTFLOW_SRTM
+    end_frame();
+
+    const log_RTER old = _RTER;
+    _RTER.alt_m = alt_m;
+    WRITE_REPLAY_BLOCK_IFCHANGED(RTER, _RTER, old);
+#endif
 }
 
 #if APM_BUILD_TYPE(APM_BUILD_Replay)
@@ -453,8 +492,10 @@ void AP_DAL::handle_message(const log_RFRF &msg, NavEKF2 &ekf2, NavEKF3 &ekf3)
 void AP_DAL::handle_message(const log_ROFH &msg, NavEKF2 &ekf2, NavEKF3 &ekf3)
 {
     _ROFH = msg;
-    ekf2.writeOptFlowMeas(msg.rawFlowQuality, msg.rawFlowRates, msg.rawGyroRates, msg.msecFlowMeas, msg.posOffset, msg.heightOverride);
-    ekf3.writeOptFlowMeas(msg.rawFlowQuality, msg.rawFlowRates, msg.rawGyroRates, msg.msecFlowMeas, msg.posOffset, msg.heightOverride);
+    ekf2.writeOptFlowMeas(msg.rawFlowQuality, msg.rawFlowRates, msg.rawGyroRates, msg.msecFlowMeas, msg.posOffset, msg.heightOverride, msg.altMin);
+#if EK3_FEATURE_OPTFLOW_FUSION
+    ekf3.writeOptFlowMeas(msg.rawFlowQuality, msg.rawFlowRates, msg.rawGyroRates, msg.msecFlowMeas, msg.posOffset, msg.heightOverride, msg.altMin);
+#endif
 }
 
 /*
@@ -498,6 +539,18 @@ void AP_DAL::handle_message(const log_RBOH &msg, NavEKF2 &ekf2, NavEKF3 &ekf3)
 }
 
 /*
+ * handle terrain altitude data message
+ */
+void AP_DAL::handle_message(const log_RTER &msg, NavEKF2 &ekf2, NavEKF3 &ekf3)
+{
+#if EK3_FEATURE_OPTFLOW_SRTM
+    _RTER = msg;
+    // note that EKF2 does not accept the terrain altitude
+    ekf3.writeTerrainData(msg.alt_m);
+#endif
+}
+
+/*
   handle position reset
  */
 void AP_DAL::handle_message(const log_RSLL &msg, NavEKF2 &ekf2, NavEKF3 &ekf3)
@@ -534,6 +587,9 @@ void rprintf(const char *format, ...)
     static FILE *f;
     if (!f) {
         f = ::fopen(fname, "w");
+    }
+    if (!f) {
+        return;
     }
     va_list ap;
     va_start(ap, format);

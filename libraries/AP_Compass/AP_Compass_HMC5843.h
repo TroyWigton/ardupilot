@@ -13,6 +13,7 @@
 #include <AP_HAL/Device.h>
 
 #include "AP_Compass_Backend.h"
+#include <AP_InertialSensor/AP_InertialSensor_config.h>
 
 class AuxiliaryBus;
 class AuxiliaryBusSlave;
@@ -22,11 +23,13 @@ class AP_HMC5843_BusDriver;
 class AP_Compass_HMC5843 : public AP_Compass_Backend
 {
 public:
-    static AP_Compass_Backend *probe(AP_HAL::OwnPtr<AP_HAL::Device> dev,
+    static AP_Compass_Backend *probe(AP_HAL::Device &dev,
                                      bool force_external,
                                      enum Rotation rotation);
 
+#if AP_INERTIALSENSOR_ENABLED
     static AP_Compass_Backend *probe_mpu6000(enum Rotation rotation);
+#endif
 
     static constexpr const char *name = "HMC5843";
 
@@ -35,7 +38,7 @@ public:
     void read() override;
 
 private:
-    AP_Compass_HMC5843(AP_HMC5843_BusDriver *bus,
+    AP_Compass_HMC5843(AP_HMC5843_BusDriver &bus,
                        bool force_external, enum Rotation rotation);
 
     bool init();
@@ -59,8 +62,6 @@ private:
     int16_t _mag_x;
     int16_t _mag_y;
     int16_t _mag_z;
-
-    uint8_t _compass_instance;
 
     enum Rotation _rotation;
     
@@ -96,7 +97,7 @@ public:
 class AP_HMC5843_BusDriver_HALDevice : public AP_HMC5843_BusDriver
 {
 public:
-    AP_HMC5843_BusDriver_HALDevice(AP_HAL::OwnPtr<AP_HAL::Device> dev);
+    AP_HMC5843_BusDriver_HALDevice(AP_HAL::Device &dev);
 
     bool block_read(uint8_t reg, uint8_t *buf, uint32_t size) override;
     bool register_read(uint8_t reg, uint8_t *val) override;
@@ -121,9 +122,10 @@ public:
     }
     
 private:
-    AP_HAL::OwnPtr<AP_HAL::Device> _dev;
+    AP_HAL::Device *_dev;
 };
 
+#if AP_INERTIALSENSOR_ENABLED
 class AP_HMC5843_BusDriver_Auxiliary : public AP_HMC5843_BusDriver
 {
 public:
@@ -153,5 +155,6 @@ private:
     AuxiliaryBusSlave *_slave;
     bool _started;
 };
+#endif  // AP_INERTIALSENSOR_ENABLED
 
 #endif // AP_COMPASS_HMC5843_ENABLED

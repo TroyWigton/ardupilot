@@ -18,20 +18,35 @@ void Compass::cal_update()
     }
 
     bool running = false;
-
+    uint8_t num_compass = 0;
+    uint8_t num_compass_successful = 0;
+    
     for (Priority i(0); i<COMPASS_MAX_INSTANCES; i++) {
         if (_calibrator[i] == nullptr) {
             continue;
         }
+        num_compass++;
         if (_calibrator[i]->failed()) {
             AP_Notify::events.compass_cal_failed = 1;
         }
 
         if (_calibrator[i]->running()) {
             running = true;
-        } else if (_cal_autosave && !_cal_saved[i] && _calibrator[i]->get_state().status == CompassCalibrator::Status::SUCCESS) {
-            _accept_calibration(uint8_t(i));
+            continue;
         }
+        if (_calibrator[i]->get_state().status != CompassCalibrator::Status::SUCCESS) {
+            continue;
+        }
+        num_compass_successful++;
+        if (!_cal_autosave) {
+            // user requested to not automatically save the calibration values
+            continue;
+        }
+        if (_cal_saved[i]) {
+            // user already manually applied changes via MAV_CMD_DO_ACCEPT_MAG_CAL
+            continue;
+        }
+        _accept_calibration(uint8_t(i));
     }
 
     AP_Notify::flags.compass_cal_running = running;
@@ -39,10 +54,21 @@ void Compass::cal_update()
     if (is_calibrating()) {
         _cal_has_run = true;
         return;
-    } else if (_cal_has_run && _auto_reboot()) {
-        hal.scheduler->delay(1000);
-        hal.scheduler->reboot(false);
+    } 
+    if (!_cal_has_run) {
+        // calibration hasn't started yet
+        return;
     }
+    if (num_compass != num_compass_successful) {
+        // only reboot if all successful
+        return;
+    }
+    if (!_compass_cal_autoreboot) {
+        // user did not request autoreboot
+        return;
+    }
+    hal.scheduler->delay(1000);
+    hal.scheduler->reboot();
 }
 
 bool Compass::_start_calibration(uint8_t i, bool retry, float delay)
@@ -63,7 +89,7 @@ bool Compass::_start_calibration(uint8_t i, bool retry, float delay)
 #endif
     
     if (_calibrator[prio] == nullptr) {
-        _calibrator[prio] = new CompassCalibrator();
+        _calibrator[prio] = NEW_NOTHROW CompassCalibrator();
         if (_calibrator[prio] == nullptr) {
             GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Compass cal object not initialised");
             return false;
@@ -71,7 +97,7 @@ bool Compass::_start_calibration(uint8_t i, bool retry, float delay)
     }
 
     if (option_set(Option::CAL_REQUIRE_GPS)) {
-        if (AP::gps().status() < AP_GPS::GPS_OK_FIX_2D) {
+        if (AP::gps().status() < AP_GPS_FixType::FIX_2D) {
             GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Compass cal requires GPS lock");
             return false;
         }
@@ -105,7 +131,7 @@ bool Compass::_start_calibration(uint8_t i, bool retry, float delay)
     }
 
     // disable compass learning both for calibration and after completion
-    _learn.set_and_save(0);
+    _learn.set_and_save(LearnType::NONE);
 
     return true;
 }
@@ -302,8 +328,11 @@ bool Compass::send_mag_cal_report(const GCS_MAVLINK& link)
             continue;
         case CompassCalibrator::Status::SUCCESS:
         case CompassCalibrator::Status::FAILED:
-        case CompassCalibrator::Status::BAD_ORIENTATION:
-        case CompassCalibrator::Status::BAD_RADIUS:
+        case CompassCalibrator::Status::FAILED_ORIENTATION:
+        case CompassCalibrator::Status::FAILED_RADIUS:
+        case CompassCalibrator::Status::FAILED_OFFSETS:
+        case CompassCalibrator::Status::FAILED_DIAG_SCALING:
+        case CompassCalibrator::Status::FAILED_RESIDUALS_HIGH:
             // ensure we don't try to send with no space available
             if (!HAVE_PAYLOAD_SPACE(chan, MAG_CAL_REPORT)) {
                 return false;
@@ -342,8 +371,11 @@ bool Compass::is_calibrating() const
             case CompassCalibrator::Status::NOT_STARTED:
             case CompassCalibrator::Status::SUCCESS:
             case CompassCalibrator::Status::FAILED:
-            case CompassCalibrator::Status::BAD_ORIENTATION:
-            case CompassCalibrator::Status::BAD_RADIUS:
+            case CompassCalibrator::Status::FAILED_ORIENTATION:
+            case CompassCalibrator::Status::FAILED_RADIUS:
+            case CompassCalibrator::Status::FAILED_OFFSETS:
+            case CompassCalibrator::Status::FAILED_DIAG_SCALING:
+            case CompassCalibrator::Status::FAILED_RESIDUALS_HIGH:
                 // this backend isn't calibrating,
                 // but maybe the next one is:
                 continue;
@@ -405,6 +437,10 @@ MAV_RESULT Compass::handle_mag_cal_command(const mavlink_command_int_t &packet)
             if (!_start_calibration_mask(mag_mask, retry, autosave, delay, autoreboot)) {
                 result = MAV_RESULT_FAILED;
             }
+        }
+
+        if (result != MAV_RESULT_ACCEPTED) {
+            GCS_SEND_TEXT(MAV_SEVERITY_NOTICE, "Compass calibration failed to start");
         }
 
         break;
@@ -504,7 +540,7 @@ bool Compass::get_uncorrected_field(uint8_t instance, Vector3f &field) const
 
   This assumes that the compass is correctly scaled in milliGauss
 */
-MAV_RESULT Compass::mag_cal_fixed_yaw(float yaw_deg, uint8_t compass_mask,
+bool Compass::mag_cal_fixed_yaw(float yaw_deg, uint8_t compass_mask,
                                       float lat_deg, float lon_deg, bool force_use)
 {
     _reset_compass_id();
@@ -512,9 +548,9 @@ MAV_RESULT Compass::mag_cal_fixed_yaw(float yaw_deg, uint8_t compass_mask,
         Location loc;
         // get AHRS position. If unavailable then try GPS location
         if (!AP::ahrs().get_location(loc)) {
-            if (AP::gps().status() < AP_GPS::GPS_OK_FIX_3D) {
+            if (AP::gps().status() < AP_GPS_FixType::FIX_3D) {
                 GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Mag: no position available");
-                return MAV_RESULT_FAILED;
+                return false;
             }
             loc = AP::gps().location();
         }
@@ -528,17 +564,17 @@ MAV_RESULT Compass::mag_cal_fixed_yaw(float yaw_deg, uint8_t compass_mask,
     float inclination;
     if (!AP_Declination::get_mag_field_ef(lat_deg, lon_deg, intensity, declination, inclination)) {
         GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Mag: WMM table error");
-        return MAV_RESULT_FAILED;
+        return false;
     }
 
     // create a field vector and rotate to the required orientation
     Vector3f field(1e3f * intensity, 0.0f, 0.0f);
     Matrix3f R;
-    R.from_euler(0.0f, -ToRad(inclination), ToRad(declination));
+    R.from_euler(0.0f, -radians(inclination), radians(declination));
     field = R * field;
 
     Matrix3f dcm;
-    dcm.from_euler(AP::ahrs().roll, AP::ahrs().pitch, radians(yaw_deg));
+    dcm.from_euler(AP::ahrs().get_roll_rad(), AP::ahrs().get_pitch_rad(), radians(yaw_deg));
 
     // Rotate into body frame using provided yaw
     field = dcm.transposed() * field;
@@ -552,14 +588,14 @@ MAV_RESULT Compass::mag_cal_fixed_yaw(float yaw_deg, uint8_t compass_mask,
             continue;
         }
         if (!healthy(i)) {
-            GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Mag[%u]: unhealthy\n", i);
-            return MAV_RESULT_FAILED;
+            GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Mag[%u]: unhealthy", i);
+            return false;
         }
 
         Vector3f measurement;
         if (!get_uncorrected_field(i, measurement)) {
             GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Mag[%u]: bad uncorrected field", i);
-            return MAV_RESULT_FAILED;
+            return false;
         }
 
         Vector3f offsets = field - measurement;
@@ -572,7 +608,7 @@ MAV_RESULT Compass::mag_cal_fixed_yaw(float yaw_deg, uint8_t compass_mask,
 #endif
     }
 
-    return MAV_RESULT_ACCEPTED;
+    return true;
 }
 
 #endif  // AP_COMPASS_CALIBRATION_FIXED_YAW_ENABLED

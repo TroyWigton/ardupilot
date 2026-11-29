@@ -85,7 +85,7 @@ const AP_Param::GroupInfo AP_OSD::var_info[] = {
     // @Param: _OPTIONS
     // @DisplayName: OSD Options
     // @Description: This sets options that change the display
-    // @Bitmask: 0:UseDecimalPack, 1:InvertedWindArrow, 2:InvertedAHRoll, 3:Convert feet to miles at 5280ft instead of 10000ft, 4:DisableCrosshair, 5:TranslateArrows, 6:AviationStyleAH
+    // @Bitmask: 0:UseDecimalPack, 1:InvertedWindArrow, 2:InvertedAHRoll, 3:Convert feet to miles at 5280ft instead of 10000ft, 4:DisableCrosshair, 5:TranslateArrows, 6:AviationStyleAH, 7:Prefix LQ with RF Mode
     // @User: Standard
     AP_GROUPINFO("_OPTIONS", 8, AP_OSD, options, OPTION_DECIMAL_PACK),
 
@@ -114,10 +114,10 @@ const AP_Param::GroupInfo AP_OSD::var_info[] = {
 
     // @Param: _W_RSSI
     // @DisplayName: RSSI warn level (in %)
-    // @Description: Set level at which RSSI item will flash
-    // @Range: 0 99
+    // @Description: Set level at which RSSI item will flash (in positive % or negative dBm values as applicable). 30% or -100dBm are defaults.
+    // @Range: -128 100
     // @User: Standard
-    AP_GROUPINFO("_W_RSSI", 12, AP_OSD, warn_rssi, 30),
+    AP_GROUPINFO("_W_RSSI", 12, AP_OSD, warn_rssi, AP_OSD_WARN_RSSI_DEFAULT),
 
     // @Param: _W_NSAT
     // @DisplayName: NSAT warn level
@@ -214,6 +214,38 @@ const AP_Param::GroupInfo AP_OSD::var_info[] = {
     // @User: Standard
     AP_GROUPINFO("_W_ACRVOLT", 31, AP_OSD, warn_avgcellrestvolt, 3.6f),
 
+#if AP_OSD_EXTENDED_LNK_STATS
+    // @Param: _W_LQ
+    // @DisplayName: RC link quality warn level (in %)
+    // @Description: Set level at which RC_LQ item will flash (%)
+    // @Range: 0 100
+    // @User: Standard
+    AP_GROUPINFO("_W_LQ", 33, AP_OSD, warn_lq, 50),
+
+    // @Param: _W_SNR
+    // @DisplayName: RC link SNR warn level (in %)
+    // @Description: Set level at which RC_SNR item will flash (in db)
+    // @Range: -20 10
+    // @User: Standard
+    AP_GROUPINFO("_W_SNR", 34, AP_OSD, warn_snr, 0),
+#endif
+
+#if HAL_OSD_SIDEBAR_ENABLE
+    // @Param: _SB_H_OFS
+    // @DisplayName: Sidebar horizontal offset
+    // @Description: Extends the spacing between the sidebar elements by this amount of columns. Positive values increases the width to the right of the screen.
+    // @Range: 0 20
+    // @User: Standard
+    AP_GROUPINFO("_SB_H_OFS", 35, AP_OSD, sidebar_h_offset, 0),
+
+    // @Param: _SB_V_EXT
+    // @DisplayName: Sidebar vertical extension
+    // @Description: Increase of vertical length of the sidebar itens by this amount of lines. Applied equally both above and below the default setting.
+    // @Range: 0 10
+    // @User: Standard
+    AP_GROUPINFO("_SB_V_EXT", 36, AP_OSD, sidebar_v_ext, 0),
+#endif // HAL_OSD_SIDEBAR_ENABLE
+
 #endif //osd enabled
 #if OSD_PARAM_ENABLED
     // @Group: 5_
@@ -256,8 +288,8 @@ AP_OSD::AP_OSD()
     }
     AP_Param::setup_object_defaults(this, var_info);
 #if OSD_ENABLED
-    // default first screen enabled
-    screen[0].enabled.set(1);
+    // force first screen enabled
+    screen[0].enabled.set_and_default(1);
     previous_pwm_screen = -1;
 #endif
 #ifdef WITH_SITL_OSD
@@ -277,7 +309,8 @@ void AP_OSD::init()
         osd_types(osd_type2.get())
     };
     for (uint8_t instance = 0; instance < OSD_MAX_INSTANCES; instance++) {
-        if (init_backend(types[instance], instance)) {
+        // pack the backends that start, so none sits beyond _backend_count
+        if (init_backend(types[instance], _backend_count)) {
             _backend_count++;
         }
     }
@@ -288,6 +321,11 @@ void AP_OSD::init()
 
 bool AP_OSD::init_backend(const AP_OSD::osd_types type, const uint8_t instance)
 {
+    // don't re-initialize if backend already exists
+    if (_backends[instance] != nullptr) {
+        return false;
+    }
+
     // check if we can run this backend instance in parallel with backend instance 0
     if (instance > 0) {
         if (_backends[0] && !_backends[0]->is_compatible_with_backend_type(type)) {
@@ -371,11 +409,31 @@ void AP_OSD::osd_thread()
             update_stats();
             update_current_screen();
         }
+#if AP_EXTERNAL_BINDING_ENABLED
+        // hold the semaphore so scripting cannot draw to the OSD while the
+        // OSD thread is updating it, and vice versa
+        WITH_SEMAPHORE(_sem);
+        if (!scripting_override) {
+            update_osd();
+        } else {
+            override_count++;
+            if (override_count > 20) {
+                // timeout after 2 seconds and return to normal OSD
+                scripting_override = false;
+                override_count = 0;
+            }
+        }
+#else
         update_osd();
+#endif // AP_EXTERNAL_BINDING_ENABLED
+        // only this thread can read a backend's uart; _sem keeps a reply out of a script's OSD call
+        for (uint8_t instance = 0; instance < _backend_count; instance++) {
+            _backends[instance]->osd_thread_update();
+        }
     }
 }
 
-void AP_OSD::update_osd()
+void AP_OSD::update_osd(bool flush_scripting_backend)
 {
     for (uint8_t instance = 0; instance < _backend_count; instance++) {
         _backends[instance]->clear();
@@ -388,7 +446,9 @@ void AP_OSD::update_osd()
             }
         }
 
-        _backends[instance]->flush();
+        if (flush_scripting_backend || instance != 0) {
+            _backends[instance]->flush();
+        }
     }
 }
 
@@ -425,7 +485,7 @@ void AP_OSD::update_stats()
             home_loc = ahrs.get_home();
         }
         ahrs.get_relative_position_D_home(alt);
-        have_airspeed_estimate = ahrs.airspeed_estimate(aspd_mps);
+        have_airspeed_estimate = ahrs.airspeed_EAS(aspd_mps);
     }
     float speed = v.length();
     if (speed < 0.178) {
@@ -446,6 +506,7 @@ void AP_OSD::update_stats()
     // maximum altitude
     alt = -alt;
     _stats.max_alt_m = fmaxf(_stats.max_alt_m, alt);
+#if AP_BATTERY_ENABLED
     // maximum current
     AP_BattMonitor &battery = AP::battery();
     float amps;
@@ -457,11 +518,14 @@ void AP_OSD::update_stats()
     if (voltage > 0) {
         _stats.min_voltage_v = fminf(_stats.min_voltage_v, voltage);
     }
+#endif
+#if AP_RSSI_ENABLED
     // minimum rssi
     AP_RSSI *ap_rssi = AP_RSSI::get_singleton();
     if (ap_rssi) {
         _stats.min_rssi = fminf(_stats.min_rssi, ap_rssi->read_receiver_rssi());
     }
+#endif
     // max airspeed either true or synthetic
     if (have_airspeed_estimate) {
         _stats.max_airspeed_mps = fmaxf(_stats.max_airspeed_mps, aspd_mps);
@@ -470,7 +534,7 @@ void AP_OSD::update_stats()
     // max esc temp
     AP_ESC_Telem& telem = AP::esc_telem();
     int16_t highest_temperature = 0;
-    telem.get_highest_motor_temperature(highest_temperature);
+    telem.get_highest_temperature(highest_temperature);
     _stats.max_esc_temp = MAX(_stats.max_esc_temp, highest_temperature);
 #endif
 }
@@ -509,7 +573,8 @@ void AP_OSD::update_current_screen()
         return;
     }
 
-    RC_Channel *channel = RC_Channels::rc_channel(rc_channel-1);
+#if AP_RC_CHANNEL_ENABLED
+    RC_Channel *channel = rc().channel(rc_channel-1);
     if (channel == nullptr) {
         return;
     }
@@ -564,6 +629,7 @@ void AP_OSD::update_current_screen()
         break;
     }
     switch_debouncer = false;
+#endif  // AP_RC_CHANNEL_ENABLED
 }
 
 //select next avaliable screen, do nothing if all screens disabled
@@ -595,7 +661,8 @@ bool AP_OSD::pre_arm_check(char *failure_msg, const uint8_t failure_msg_len) con
 #endif  
 
     //check if second backend was requested by user but not instantiated
-    if (osd_type.get() != OSD_NONE && _backend_count == 1 && osd_type2.get() != OSD_NONE) {
+    if (osd_type.get() != OSD_NONE && _backend_count == 1 && osd_type2.get() != OSD_NONE &&
+        _backends[0]->get_backend_type() == osd_types(osd_type.get())) {
         hal.util->snprintf(failure_msg, failure_msg_len, "OSD_TYPE2 not compatible with first OSD");
         return false; 
     }

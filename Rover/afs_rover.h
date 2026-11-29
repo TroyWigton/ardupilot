@@ -18,7 +18,7 @@
   advanced failsafe support for rover
  */
 
-#if ADVANCED_FAILSAFE == ENABLED
+#if AP_ROVER_ADVANCED_FAILSAFE_ENABLED
 #include <AP_AdvancedFailsafe/AP_AdvancedFailsafe.h>
 
 /*
@@ -43,4 +43,4 @@ protected:
     void set_mode_auto(void) override;
 };
 
-#endif  // ADVANCED_FAILSAFE
+#endif  // AP_ROVER_ADVANCED_FAILSAFE_ENABLED

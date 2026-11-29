@@ -16,9 +16,11 @@
   simulator connector for XPlane
 */
 
-#include "SIM_XPlane.h"
+#include "SIM_config.h"
 
-#if HAL_SIM_XPLANE_ENABLED
+#if AP_SIM_XPLANE_ENABLED
+
+#include "SIM_XPlane.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -30,7 +32,6 @@
 #include <AP_HAL/AP_HAL.h>
 #include <AP_Filesystem/AP_Filesystem.h>
 #include <SRV_Channel/SRV_Channel.h>
-#include "picojson.h"
 #include <AP_Vehicle/AP_Vehicle_Type.h>
 
 // ignore cast errors in this case to keep complexity down
@@ -106,7 +107,7 @@ XPlane::XPlane(const char *frame_str) :
 
     // XPlane sensor data is not good enough for EKF. Use fake EKF by default
     AP_Param::set_default_by_name("AHRS_EKF_TYPE", 10);
-    AP_Param::set_default_by_name("GPS_TYPE", 100);
+    AP_Param::set_default_by_name("GPS1_TYPE", 100);
     AP_Param::set_default_by_name("INS_GYR_CAL", 0);
 
 #if APM_BUILD_TYPE(APM_BUILD_ArduPlane)
@@ -117,16 +118,26 @@ XPlane::XPlane(const char *frame_str) :
 #endif
 
     if (!load_dref_map(XPLANE_JSON)) {
-        AP_HAL::panic("%s failed to load\n", XPLANE_JSON);
+        AP_HAL::panic("%s failed to load", XPLANE_JSON);
     }
 }
 
 /*
   add one DRef to list
  */
-void XPlane::add_dref(const char *name, DRefType type, const picojson::value &dref)
+void XPlane::add_dref(const char *name, DRefType type, const AP_JSON::value &dref)
 {
-    struct DRef *d = new struct DRef;
+    double channel = 0;
+    if (type != DRefType::FIXED) {
+        // the channel indexes input.servos[] when DRefs are sent
+        channel = dref.get("channel").get<double>();
+        if (channel < 1 || channel > ARRAY_SIZE(sitl_input::servos)) {
+            printf("XPlane: ignoring DRef %s with channel %d, must be 1 to %u\n",
+                   name, int(channel), unsigned(ARRAY_SIZE(sitl_input::servos)));
+            return;
+        }
+    }
+    struct DRef *d = NEW_NOTHROW struct DRef;
     if (d == nullptr) {
         AP_HAL::panic("out of memory for DRef %s", name);
     }
@@ -139,7 +150,7 @@ void XPlane::add_dref(const char *name, DRefType type, const picojson::value &dr
         d->fixed_value = dref.get("value").get<double>();
     } else {
         d->range = dref.get("range").get<double>();
-        d->channel = dref.get("channel").get<double>();
+        d->channel = channel;
     }
     // add to linked list
     d->next = drefs;
@@ -149,28 +160,35 @@ void XPlane::add_dref(const char *name, DRefType type, const picojson::value &dr
 /*
   add one joystick axis to list
  */
-void XPlane::add_joyinput(const char *label, JoyType type, const picojson::value &d)
+void XPlane::add_joyinput(const char *label, JoyType type, const AP_JSON::value &d)
 {
+    // the channel indexes rcin[] when joystick data arrives
+    const double channel = d.get("channel").get<double>();
+    if (channel < 1 || channel > ARRAY_SIZE(rcin)) {
+        printf("XPlane: ignoring %s with channel %d, must be 1 to %u\n",
+               label, int(channel), unsigned(ARRAY_SIZE(rcin)));
+        return;
+    }
     if (strncmp(label, "axis", 4) == 0) {
-        struct JoyInput *j = new struct JoyInput;
+        struct JoyInput *j = NEW_NOTHROW struct JoyInput;
         if (j == nullptr) {
             AP_HAL::panic("out of memory for JoyInput %s", label);
         }
         j->axis = atoi(label+4);
         j->type = JoyType::AXIS;
-        j->channel = d.get("channel").get<double>();
+        j->channel = channel;
         j->input_min = d.get("input_min").get<double>();
         j->input_max = d.get("input_max").get<double>();
         j->next = joyinputs;
         joyinputs = j;
     }
     if (strncmp(label, "button", 6) == 0) {
-        struct JoyInput *j = new struct JoyInput;
+        struct JoyInput *j = NEW_NOTHROW struct JoyInput;
         if (j == nullptr) {
             AP_HAL::panic("out of memory for JoyInput %s", label);
         }
         j->type = JoyType::BUTTON;
-        j->channel = d.get("channel").get<double>();
+        j->channel = channel;
         j->mask = d.get("mask").get<double>();
         j->next = joyinputs;
         joyinputs = j;
@@ -180,7 +198,7 @@ void XPlane::add_joyinput(const char *label, JoyType type, const picojson::value
 /*
   handle a setting
  */
-void XPlane::handle_setting(const picojson::value &d)
+void XPlane::handle_setting(const AP_JSON::value &d)
 {
     if (d.contains("debug")) {
         dref_debug = d.get("debug").get<double>();
@@ -205,8 +223,9 @@ bool XPlane::load_dref_map(const char *map_json)
     if (fname == nullptr) {
         return false;
     }
-    picojson::value *obj = (picojson::value *)load_json(fname);
+    AP_JSON::value *obj = AP_JSON::load_json(fname);
     if (obj == nullptr) {
+        free((void*)fname);
         return false;
     }
 
@@ -230,14 +249,15 @@ bool XPlane::load_dref_map(const char *map_json)
     
     uint32_t count = 0;
     // obtain a const reference to the map, and print the contents
-    const picojson::value::object& o = obj->get<picojson::object>();
-    for (picojson::value::object::const_iterator i = o.begin();
+    const AP_JSON::value::object& o = obj->get<AP_JSON::value::object>();
+    for (AP_JSON::value::object::const_iterator i = o.begin();
          i != o.end();
          ++i) {
         const char *label = i->first.c_str();
         const auto &d = i->second;
         if (strchr(label, '/') != nullptr) {
-            const char *type_s = d.get("type").to_str().c_str();
+            const auto str = d.get("type").to_str();
+            const char *type_s = str.c_str();
             if (strcmp(type_s, "angle") == 0) {
                 add_dref(label, DRefType::ANGLE, d);
             } else if (strcmp(type_s, "range") == 0) {
@@ -301,7 +321,7 @@ void XPlane::select_data(void)
     }
     struct PACKED {
         uint8_t  marker[5] { 'D', 'S', 'E', 'L', '0' };
-        uint32_t data[8] {};
+        uint32_t data[ARRAY_SIZE(required_data)];
     } dsel;
     uint8_t count = 0;
     for (uint8_t i=0; i<ARRAY_SIZE(required_data); i++) {
@@ -312,7 +332,8 @@ void XPlane::select_data(void)
         dsel.data[count++] = required_data[i];
     }
     if (count != 0) {
-        socket_out.send(&dsel, sizeof(dsel));
+        // DSEL takes a variable number of codes, only send the ones we filled
+        socket_out.send(&dsel, sizeof(dsel.marker) + count * sizeof(dsel.data[0]));
         printf("Selecting %u data types\n", (unsigned)count);
     }
 }
@@ -646,7 +667,7 @@ void XPlane::send_dref(const char *name, float value)
         char name[500];
     } d {};
     d.value = value;
-    strcpy(d.name, name);
+    strncpy(d.name, name, sizeof(d.name)-1);
     socket_out.send(&d, sizeof(d));
     if (dref_debug > 0) {
         ::printf("-> %s : %.3f\n", name, value);
@@ -666,7 +687,7 @@ void XPlane::request_dref(const char *name, uint8_t code, uint32_t rate)
     } d {};
     d.rate_hz = rate;
     d.code = code; // given back in responses
-    strcpy(d.name, name);
+    strncpy(d.name, name, sizeof(d.name)-1);
     socket_in.sendto(&d, sizeof(d), xplane_ip, xplane_port);
 }
 
@@ -683,6 +704,8 @@ void XPlane::update(const struct sitl_input &input)
     if (receive_data()) {
         send_drefs(input);
     }
+
+    update_battery();
 
     uint32_t now = AP_HAL::millis();
     if (report.last_report_ms == 0) {
@@ -701,4 +724,4 @@ void XPlane::update(const struct sitl_input &input)
     check_reload_dref();
 }
 
-#endif  // HAL_SIM_XPLANE_ENABLED
+#endif  // AP_SIM_XPLANE_ENABLED

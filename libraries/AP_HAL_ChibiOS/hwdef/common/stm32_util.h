@@ -43,6 +43,7 @@ void *malloc_axi_sram(size_t size);
 void *malloc_fastmem(size_t size);
 void *malloc_eth_safe(size_t size);
 thread_t *thread_create_alloc(size_t size, const char *name, tprio_t prio, tfunc_t pf, void *arg);
+bool mem_is_dma_safe(const void *addr, uint32_t size, bool filesystem_op);
 
 struct memory_region {
     void *address;
@@ -116,6 +117,17 @@ enum PalPushPull {
 void palLineSetPushPull(ioline_t line, enum PalPushPull pp);
 #endif
 
+// pin mode change, safe against concurrent changes to the same port.
+// For threads and kernel ISRs, not fast ISRs or fault handlers
+void stm32_set_line_mode(ioline_t line, iomode_t mode);
+
+// toggle a pin with a BSRR write. palToggleLine() writes the whole port
+// output register, which can undo concurrent writes to other pins
+static inline void stm32_toggle_line(ioline_t line)
+{
+    palWriteLine(line, ((palReadLatch(PAL_PORT(line)) >> PAL_PAD(line)) & 1U) ^ 1U);
+}
+
 // set n RTC backup registers starting at given idx
 void set_rtc_backup(uint8_t idx, const uint32_t *v, uint8_t n);
 
@@ -185,12 +197,13 @@ void stm32_flash_protect_flash(bool bootloader, bool protect);
 void stm32_flash_unprotect_flash(void);
 
 // allow stack view code to show free ISR stack
-extern uint32_t __main_stack_base__;
-extern uint32_t __main_stack_end__;
-extern uint32_t __main_thread_stack_base__;
-extern uint32_t __main_thread_stack_end__;
+extern stkalign_t __main_stack_base__;
+extern stkalign_t __main_stack_end__;
+extern stkalign_t __main_thread_stack_base__;
+extern stkalign_t __main_thread_stack_end__;
+
+void stm32_disable_cm4_core(void);
 
 #ifdef __cplusplus
 }
 #endif
-

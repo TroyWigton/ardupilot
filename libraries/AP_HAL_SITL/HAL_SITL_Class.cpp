@@ -1,4 +1,5 @@
 #include <AP_HAL/AP_HAL.h>
+#include <AP_Common/AP_Common.h>
 
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL
 
@@ -6,6 +7,10 @@
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "AP_HAL_SITL.h"
 #include "AP_HAL_SITL_Namespace.h"
@@ -30,39 +35,48 @@
 #include <AP_InternalError/AP_InternalError.h>
 #include <AP_Logger/AP_Logger.h>
 #include <AP_RCProtocol/AP_RCProtocol_config.h>
+#include <AP_HAL/SIMState.h>
+#include <AP_HAL/utility/Socket_native.h>
 
 using namespace HALSITL;
 
-HAL_SITL& hal_sitl = (HAL_SITL&)AP_HAL::get_HAL();
+HAL_SITL& hal_sitl = (HAL_SITL&)AP_HAL::get_HAL_mutable();
 
 static Storage sitlStorage;
 static SITL_State sitlState;
 static Scheduler sitlScheduler(&sitlState);
 #if AP_RCPROTOCOL_ENABLED
-static RCInput sitlRCInput(&sitlState);
+static RCInput sitlRCInput;
 #else
 static Empty::RCInput  sitlRCInput;
 #endif
 static RCOutput sitlRCOutput(&sitlState);
 static GPIO sitlGPIO(&sitlState);
 static AnalogIn sitlAnalogIn(&sitlState);
+
+#if AP_SIM_ENABLED
+static AP_HAL::SIMState xsimstate;
+#endif
+
+#if HAL_WITH_DSP
 static DSP dspDriver;
+#endif
 
 
 // use the Empty HAL for hardware we don't emulate
 static Empty::OpticalFlow emptyOpticalFlow;
 static Empty::Flash emptyFlash;
 
-static UARTDriver sitlUart0Driver(0, &sitlState);
-static UARTDriver sitlUart1Driver(1, &sitlState);
-static UARTDriver sitlUart2Driver(2, &sitlState);
-static UARTDriver sitlUart3Driver(3, &sitlState);
-static UARTDriver sitlUart4Driver(4, &sitlState);
-static UARTDriver sitlUart5Driver(5, &sitlState);
-static UARTDriver sitlUart6Driver(6, &sitlState);
-static UARTDriver sitlUart7Driver(7, &sitlState);
-static UARTDriver sitlUart8Driver(8, &sitlState);
-static UARTDriver sitlUart9Driver(9, &sitlState);
+static UARTDriver sitlSerial0Driver(0, &sitlState);
+static UARTDriver sitlSerial1Driver(1, &sitlState);
+static UARTDriver sitlSerial2Driver(2, &sitlState);
+static UARTDriver sitlSerial3Driver(3, &sitlState);
+static UARTDriver sitlSerial4Driver(4, &sitlState);
+static UARTDriver sitlSerial5Driver(5, &sitlState);
+static UARTDriver sitlSerial6Driver(6, &sitlState);
+static UARTDriver sitlSerial7Driver(7, &sitlState);
+static UARTDriver sitlSerial8Driver(8, &sitlState);
+static UARTDriver sitlSerial9Driver(9, &sitlState);
 
 static I2CDeviceManager i2c_mgr_instance;
 
@@ -81,22 +95,22 @@ static Empty::WSPIDeviceManager wspi_mgr_instance;
 
 HAL_SITL::HAL_SITL() :
     AP_HAL::HAL(
-        &sitlUart0Driver,   /* uartA */
-        &sitlUart1Driver,   /* uartB */
-        &sitlUart2Driver,   /* uartC */
-        &sitlUart3Driver,   /* uartD */
-        &sitlUart4Driver,   /* uartE */
-        &sitlUart5Driver,   /* uartF */
-        &sitlUart6Driver,   /* uartG */
-        &sitlUart7Driver,   /* uartH */
-        &sitlUart8Driver,   /* uartI */
-        &sitlUart9Driver,   /* uartJ */
+        &sitlSerial0Driver,
+        &sitlSerial1Driver,
+        &sitlSerial2Driver,
+        &sitlSerial3Driver,
+        &sitlSerial4Driver,
+        &sitlSerial5Driver,
+        &sitlSerial6Driver,
+        &sitlSerial7Driver,
+        &sitlSerial8Driver,
+        &sitlSerial9Driver,
         &i2c_mgr_instance,
         &spi_mgr_instance,  /* spi */
         &wspi_mgr_instance,
         &sitlAnalogIn,      /* analogin */
         &sitlStorage, /* storage */
-        &sitlUart0Driver,   /* console */
+        &sitlSerial0Driver, /* console */
         &sitlGPIO,          /* gpio */
         &sitlRCInput,       /* rcinput */
         &sitlRCOutput,      /* rcoutput */
@@ -104,7 +118,12 @@ HAL_SITL::HAL_SITL() :
         &utilInstance,      /* util */
         &emptyOpticalFlow,  /* onboard optical flow */
         &emptyFlash,        /* flash driver */
+#if AP_SIM_ENABLED
+&xsimstate,
+#endif
+#if HAL_WITH_DSP
         &dspDriver,         /* dsp driver */
+#endif
 #if HAL_NUM_CAN_IFACES
         (AP_HAL::CANIface**)canDrivers
 #else
@@ -121,13 +140,16 @@ static char *new_argv[100];
  */
 static bool watchdog_save(const uint32_t *data, uint32_t nwords)
 {
-    int fd = ::open("persistent.dat", O_WRONLY|O_CREAT|O_TRUNC, 0644);
+    int fd = ::open("persistent.dat.tmp", O_WRONLY|O_CREAT|O_TRUNC, 0644);
     bool ret = false;
     if (fd != -1) {
         if (::write(fd, data, nwords*4) == (ssize_t)(nwords*4)) {
             ret = true;
         }
         ::close(fd);
+    }
+    if (ret) {
+        ret = ::rename("persistent.dat.tmp", "persistent.dat") == 0;
     }
     return ret;
 }
@@ -153,7 +175,12 @@ static void sig_alrm(int signum)
 {
     static char env[] = "SITL_WATCHDOG_RESET=1";
     putenv(env);
-    printf("GOT SIGALRM\n");
+    // not printf: printf is not async-signal-safe, and this handler
+    // runs at an arbitrary point in the program - including inside
+    // stdio itself
+    static const char msg[] = "GOT SIGALRM\n";
+    IGNORE_RETURN(::write(2, msg, sizeof(msg)-1));
+    SocketAPM_native::cleanup_unix_paths();
     execv(new_argv[0], new_argv);
 }
 
@@ -199,6 +226,11 @@ bool HAL_SITL::run_in_maintenance_mode() const
 }
 #endif
 
+uint32_t HAL_SITL::get_uart_output_full_queue_count() const
+{
+    return _sitl_state->_serial_0_outqueue_full_count;
+}
+
 void HAL_SITL::run(int argc, char * const argv[], Callbacks* callbacks) const
 {
     assert(callbacks);
@@ -225,8 +257,9 @@ void HAL_SITL::run(int argc, char * const argv[], Callbacks* callbacks) const
 
     // form a new argv, removing problem parameters. This is used for reboot
     uint8_t new_argv_offset = 0;
-    for (uint8_t i=0; i<ARRAY_SIZE(new_argv) && i<argc; i++) {
-        if (!strcmp(argv[i], "-w")) {
+    // leave room for the nullptr that ends the list for execv()
+    for (uint8_t i=0; i<ARRAY_SIZE(new_argv)-1 && i<argc; i++) {
+        if (!strcmp(argv[i], "-w") || !strcmp(argv[i], "--wipe")) {
             // don't wipe params on reboot
             continue;
         }
@@ -295,13 +328,33 @@ void HAL_SITL::run(int argc, char * const argv[], Callbacks* callbacks) const
 
 void HAL_SITL::actually_reboot()
 {
+#if HAL_SITL_WASM_ENABLED
+    // Emscripten cannot exec; terminate so the host can recreate the Worker.
+    abort();
+#else
+    // exec() closes every serial port's socket: hand what is queued to
+    // the peers first, so a reboot's COMMAND_ACK reaches the GCS. All
+    // ports together get at most 1s, inside the 2s SITL watchdog, as a
+    // port that never drains or a peer reading slower than a thread
+    // still writes would otherwise hold the reboot
+    const uint64_t deadline_ms = HALSITL::SITL_State_Common::wall_millis() + 1000;
+    for (uint8_t i=0; i<hal_sitl.num_serial; i++) {
+        ((HALSITL::UARTDriver *)hal_sitl.serial(i))->drain_before_exec(500, deadline_ms);
+    }
+    SocketAPM_native::cleanup_unix_paths();
     execv(new_argv[0], new_argv);
     AP_HAL::panic("PANIC: REBOOT FAILED: %s", strerror(errno));
+#endif
 }
 
+static HAL_SITL hal_sitl_inst;
+
 const AP_HAL::HAL& AP_HAL::get_HAL() {
-    static const HAL_SITL hal;
-    return hal;
+    return hal_sitl_inst;
+}
+
+AP_HAL::HAL& AP_HAL::get_HAL_mutable() {
+    return hal_sitl_inst;
 }
 
 #endif  // CONFIG_HAL_BOARD == HAL_BOARD_SITL

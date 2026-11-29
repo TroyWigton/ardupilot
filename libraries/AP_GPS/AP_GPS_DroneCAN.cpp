@@ -40,19 +40,10 @@ extern const AP_HAL::HAL& hal;
 #define GPS_UAVCAN_DEBUGGING 0
 
 #if GPS_UAVCAN_DEBUGGING
-#if defined(HAL_BUILD_AP_PERIPH)
- extern "C" {
-   void can_printf(const char *fmt, ...);
- }
- # define Debug(fmt, args ...)  do {can_printf("%s:%d: " fmt "\n", __FUNCTION__, __LINE__, ## args);} while(0)
-#else
  # define Debug(fmt, args ...)  do {hal.console->printf("%s:%d: " fmt "\n", __FUNCTION__, __LINE__, ## args); hal.scheduler->delay(1); } while(0)
-#endif
 #else
  # define Debug(fmt, args ...)
 #endif
-
-#define LOG_TAG "GPS"
 
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL
 #define NATIVE_TIME_OFFSET (AP_HAL::micros64() - AP_HAL::micros64())
@@ -63,8 +54,11 @@ AP_GPS_DroneCAN::DetectedModules AP_GPS_DroneCAN::_detected_modules[];
 HAL_Semaphore AP_GPS_DroneCAN::_sem_registry;
 
 // Member Methods
-AP_GPS_DroneCAN::AP_GPS_DroneCAN(AP_GPS &_gps, AP_GPS::GPS_State &_state, AP_GPS::GPS_Role _role) :
-    AP_GPS_Backend(_gps, _state, nullptr),
+AP_GPS_DroneCAN::AP_GPS_DroneCAN(AP_GPS &_gps,
+                                 AP_GPS::Params &_params,
+                                 AP_GPS::GPS_State &_state,
+                                 AP_GPS::GPS_Role _role) :
+    AP_GPS_Backend(_gps, _params, _state, nullptr),
     interim_state(_state),
     role(_role)
 {
@@ -86,36 +80,19 @@ AP_GPS_DroneCAN::~AP_GPS_DroneCAN()
 #endif
 }
 
-void AP_GPS_DroneCAN::subscribe_msgs(AP_DroneCAN* ap_dronecan)
+bool AP_GPS_DroneCAN::subscribe_msgs(AP_DroneCAN* ap_dronecan)
 {
-    if (ap_dronecan == nullptr) {
-        return;
-    }
+    const auto driver_index = ap_dronecan->get_driver_index();
 
-    if (Canard::allocate_sub_arg_callback(ap_dronecan, &handle_fix2_msg_trampoline, ap_dronecan->get_driver_index()) == nullptr) {
-        AP_BoardConfig::allocation_error("status_sub");
-    }
-
-    if (Canard::allocate_sub_arg_callback(ap_dronecan, &handle_aux_msg_trampoline, ap_dronecan->get_driver_index()) == nullptr) {
-        AP_BoardConfig::allocation_error("status_sub");
-    }
-
-    if (Canard::allocate_sub_arg_callback(ap_dronecan, &handle_heading_msg_trampoline, ap_dronecan->get_driver_index()) == nullptr) {
-        AP_BoardConfig::allocation_error("status_sub");
-    }
-
-    if (Canard::allocate_sub_arg_callback(ap_dronecan, &handle_status_msg_trampoline, ap_dronecan->get_driver_index()) == nullptr) {
-        AP_BoardConfig::allocation_error("status_sub");
-    }
+    return (Canard::allocate_sub_arg_callback(ap_dronecan, &handle_fix2_msg_trampoline, driver_index) != nullptr)
+        && (Canard::allocate_sub_arg_callback(ap_dronecan, &handle_aux_msg_trampoline, driver_index) != nullptr)
+        && (Canard::allocate_sub_arg_callback(ap_dronecan, &handle_heading_msg_trampoline, driver_index) != nullptr)
+        && (Canard::allocate_sub_arg_callback(ap_dronecan, &handle_status_msg_trampoline, driver_index) != nullptr)
 #if GPS_MOVING_BASELINE
-    if (Canard::allocate_sub_arg_callback(ap_dronecan, &handle_moving_baseline_msg_trampoline, ap_dronecan->get_driver_index()) == nullptr) {
-        AP_BoardConfig::allocation_error("moving_baseline_sub");
-    }
-
-    if (Canard::allocate_sub_arg_callback(ap_dronecan, &handle_relposheading_msg_trampoline, ap_dronecan->get_driver_index()) == nullptr) {
-        AP_BoardConfig::allocation_error("relposheading_sub");
-    }
+        && (Canard::allocate_sub_arg_callback(ap_dronecan, &handle_moving_baseline_msg_trampoline, driver_index) != nullptr)
+        && (Canard::allocate_sub_arg_callback(ap_dronecan, &handle_relposheading_msg_trampoline, driver_index) != nullptr)
 #endif
+    ;
 }
 
 AP_GPS_Backend* AP_GPS_DroneCAN::probe(AP_GPS &_gps, AP_GPS::GPS_State &_state)
@@ -126,13 +103,13 @@ AP_GPS_Backend* AP_GPS_DroneCAN::probe(AP_GPS &_gps, AP_GPS::GPS_State &_state)
     bool bad_override_config = false;
     for (int8_t i = GPS_MAX_RECEIVERS - 1; i >= 0; i--) {
         if (_detected_modules[i].driver == nullptr && _detected_modules[i].ap_dronecan != nullptr) {
-            if (_gps._override_node_id[_state.instance] != 0 &&
-                _gps._override_node_id[_state.instance] != _detected_modules[i].node_id) {
+            if (_gps.params[_state.instance].override_node_id != 0 &&
+                _gps.params[_state.instance].override_node_id != _detected_modules[i].node_id) {
                 continue; // This device doesn't match the correct node
             }
             last_match = found_match;
             for (uint8_t j = 0; j < GPS_MAX_RECEIVERS; j++) {
-                if (_detected_modules[i].node_id == _gps._override_node_id[j] &&
+                if (_detected_modules[i].node_id == _gps.params[j].override_node_id &&
                     (j != _state.instance)) {
                     //wrong instance
                     found_match = -1;
@@ -143,13 +120,13 @@ AP_GPS_Backend* AP_GPS_DroneCAN::probe(AP_GPS &_gps, AP_GPS::GPS_State &_state)
 
             // Handle Duplicate overrides
             for (uint8_t j = 0; j < GPS_MAX_RECEIVERS; j++) {
-                if (_gps._override_node_id[i] != 0 && (i != j) &&
-                    _gps._override_node_id[i] == _gps._override_node_id[j]) {
+                if (_gps.params[i].override_node_id != 0 && (i != j) &&
+                    _gps.params[i].override_node_id == _gps.params[j].override_node_id) {
                     bad_override_config = true;
                 }
             }
             if (bad_override_config) {
-                GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Same Node Id %lu set for multiple GPS", (unsigned long int)_gps._override_node_id[i].get());
+                GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Same Node Id %lu set for multiple GPS", (unsigned long int)_gps.params[i].override_node_id.get());
                 last_match = i;
             }
 
@@ -167,51 +144,39 @@ AP_GPS_Backend* AP_GPS_DroneCAN::probe(AP_GPS &_gps, AP_GPS::GPS_State &_state)
     // initialise the backend based on the UAVCAN Moving baseline selection
     switch (_gps.get_type(_state.instance)) {
         case AP_GPS::GPS_TYPE_UAVCAN:
-            backend = new AP_GPS_DroneCAN(_gps, _state, AP_GPS::GPS_ROLE_NORMAL);
+            backend = NEW_NOTHROW AP_GPS_DroneCAN(_gps, _gps.params[_state.instance], _state, AP_GPS::GPS_ROLE_NORMAL);
             break;
 #if GPS_MOVING_BASELINE
         case AP_GPS::GPS_TYPE_UAVCAN_RTK_BASE:
-            backend = new AP_GPS_DroneCAN(_gps, _state, AP_GPS::GPS_ROLE_MB_BASE);
+            backend = NEW_NOTHROW AP_GPS_DroneCAN(_gps, _gps.params[_state.instance], _state, AP_GPS::GPS_ROLE_MB_BASE);
             break;
         case AP_GPS::GPS_TYPE_UAVCAN_RTK_ROVER:
-            backend = new AP_GPS_DroneCAN(_gps, _state, AP_GPS::GPS_ROLE_MB_ROVER);
+            backend = NEW_NOTHROW AP_GPS_DroneCAN(_gps, _gps.params[_state.instance], _state, AP_GPS::GPS_ROLE_MB_ROVER);
             break;
 #endif
         default:
             return NULL;
     }
-    if (backend == nullptr) {
-        AP::can().log_text(AP_CANManager::LOG_ERROR,
-                            LOG_TAG,
-                            "Failed to register DroneCAN GPS Node %d on Bus %d\n",
-                            _detected_modules[found_match].node_id,
-                            _detected_modules[found_match].ap_dronecan->get_driver_index());
-    } else {
+    if (backend != nullptr) {
         _detected_modules[found_match].driver = backend;
         backend->_detected_module = found_match;
-        AP::can().log_text(AP_CANManager::LOG_INFO,
-                            LOG_TAG,
-                            "Registered DroneCAN GPS Node %d on Bus %d as instance %d\n",
-                            _detected_modules[found_match].node_id,
-                            _detected_modules[found_match].ap_dronecan->get_driver_index(),
-                            _state.instance);
         snprintf(backend->_name, ARRAY_SIZE(backend->_name), "DroneCAN%u-%u", _detected_modules[found_match].ap_dronecan->get_driver_index()+1, _detected_modules[found_match].node_id);
         _detected_modules[found_match].instance = _state.instance;
         for (uint8_t i=0; i < GPS_MAX_RECEIVERS; i++) {
-            if (_detected_modules[found_match].node_id == AP::gps()._node_id[i]) {
+            if (_detected_modules[found_match].node_id == AP::gps().params[i].node_id) {
                 if (i == _state.instance) {
                     // Nothing to do here
                     break;
                 }
                 // else swap
-                uint8_t tmp = AP::gps()._node_id[_state.instance].get();
-                AP::gps()._node_id[_state.instance].set_and_notify(_detected_modules[found_match].node_id);
-                AP::gps()._node_id[i].set_and_notify(tmp);
+                uint8_t tmp = AP::gps().params[_state.instance].node_id.get();
+                AP::gps().params[_state.instance].node_id.set_and_notify(_detected_modules[found_match].node_id);
+                AP::gps().params[i].node_id.set_and_notify(tmp);
             }
         }
 #if GPS_MOVING_BASELINE
         if (backend->role == AP_GPS::GPS_ROLE_MB_BASE) {
-            backend->rtcm3_parser = new RTCM3_Parser;
+            backend->rtcm3_parser = NEW_NOTHROW RTCM3_Parser;
             if (backend->rtcm3_parser == nullptr) {
                 GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "DroneCAN%u-%u: failed RTCMv3 parser allocation", _detected_modules[found_match].ap_dronecan->get_driver_index()+1, _detected_modules[found_match].node_id);
             }
@@ -222,34 +187,45 @@ AP_GPS_Backend* AP_GPS_DroneCAN::probe(AP_GPS &_gps, AP_GPS::GPS_State &_state)
     return backend;
 }
 
-bool AP_GPS_DroneCAN::backends_healthy(char failure_msg[], uint16_t failure_msg_len)
+bool AP_GPS_DroneCAN::inter_instance_pre_arm_checks(char failure_msg[], uint16_t failure_msg_len)
 {
+    // lint parameters and detected node IDs:
     for (uint8_t i = 0; i < GPS_MAX_RECEIVERS; i++) {
+        const auto &params_i = AP::gps().params[i];
+        // we are only interested in parameters for DroneCAN GPSs:
+        if (!is_dronecan_gps_type(params_i.type)) {
+            continue;
+        }
         bool overriden_node_found = false;
         bool bad_override_config = false;
-        if (AP::gps()._override_node_id[i] == 0) {
+        if (params_i.override_node_id == 0) {
             //anything goes
             continue;
         }
         for (uint8_t j = 0; j < GPS_MAX_RECEIVERS; j++) {
-            if (AP::gps()._override_node_id[i] == AP::gps()._override_node_id[j] && (i != j)) {
+            const auto &params_j = AP::gps().params[j];
+            // we are only interested in parameters for DroneCAN GPSs:
+            if (!is_dronecan_gps_type(params_j.type)) {
+                continue;
+            }
+            if (params_i.override_node_id == params_j.override_node_id && (i != j)) {
                 bad_override_config = true;
                 break;
             }
             if (i == _detected_modules[j].instance && _detected_modules[j].driver) {
-                if (AP::gps()._override_node_id[i] == _detected_modules[j].node_id) {
+                if (params_i.override_node_id == _detected_modules[j].node_id) {
                     overriden_node_found = true;
                     break;
                 }
             }
         }
         if (bad_override_config) {
-            snprintf(failure_msg, failure_msg_len, "Same Node Id %lu set for multiple GPS", (unsigned long int)AP::gps()._override_node_id[i].get());
+            snprintf(failure_msg, failure_msg_len, "Same Node Id %lu set for multiple GPS", (unsigned long int)params_i.override_node_id.get());
             return false;
         }
 
         if (!overriden_node_found) {
-            snprintf(failure_msg, failure_msg_len, "Selected GPS Node %lu not set as instance %d", (unsigned long int)AP::gps()._override_node_id[i].get(), i + 1);
+            snprintf(failure_msg, failure_msg_len, "Selected GPS Node %lu not set as instance %d", (unsigned long int)params_i.override_node_id.get(), i + 1);
             return false;
         }
     }
@@ -287,7 +263,7 @@ AP_GPS_DroneCAN* AP_GPS_DroneCAN::get_dronecan_backend(AP_DroneCAN* ap_dronecan,
                 _detected_modules[i].node_id = node_id;
                 // Just set the Node ID in order of appearance
                 // This will be used to set select ids
-                AP::gps()._node_id[i].set_and_notify(node_id);
+                AP::gps().params[i].node_id.set_and_notify(node_id);
                 break;
             }
         }
@@ -344,15 +320,15 @@ void AP_GPS_DroneCAN::handle_fix2_msg(const uavcan_equipment_gnss_Fix2& msg, uin
     WITH_SEMAPHORE(sem);
 
     if (msg.status == UAVCAN_EQUIPMENT_GNSS_FIX2_STATUS_NO_FIX) {
-        interim_state.status = AP_GPS::GPS_Status::NO_FIX;
+        interim_state.status = AP_GPS_FixType::NONE;
     } else {
         if (msg.status == UAVCAN_EQUIPMENT_GNSS_FIX2_STATUS_TIME_ONLY) {
-            interim_state.status = AP_GPS::GPS_Status::NO_FIX;
+            interim_state.status = AP_GPS_FixType::NONE;
         } else if (msg.status == UAVCAN_EQUIPMENT_GNSS_FIX2_STATUS_2D_FIX) {
-            interim_state.status = AP_GPS::GPS_Status::GPS_OK_FIX_2D;
+            interim_state.status = AP_GPS_FixType::FIX_2D;
             process = true;
         } else if (msg.status == UAVCAN_EQUIPMENT_GNSS_FIX2_STATUS_3D_FIX) {
-            interim_state.status = AP_GPS::GPS_Status::GPS_OK_FIX_3D;
+            interim_state.status = AP_GPS_FixType::FIX_3D;
             process = true;
         }
 
@@ -366,15 +342,17 @@ void AP_GPS_DroneCAN::handle_fix2_msg(const uavcan_equipment_gnss_Fix2& msg, uin
             }
         }
 
-        if (interim_state.status == AP_GPS::GPS_Status::GPS_OK_FIX_3D) {
+        if (interim_state.status == AP_GPS_FixType::FIX_3D) {
             if (msg.mode == UAVCAN_EQUIPMENT_GNSS_FIX2_MODE_DGPS) {
-                interim_state.status = AP_GPS::GPS_Status::GPS_OK_FIX_3D_DGPS;
+                interim_state.status = AP_GPS_FixType::DGPS;
             } else if (msg.mode == UAVCAN_EQUIPMENT_GNSS_FIX2_MODE_RTK) {
                 if (msg.sub_mode == UAVCAN_EQUIPMENT_GNSS_FIX2_SUB_MODE_RTK_FLOAT) {
-                    interim_state.status = AP_GPS::GPS_Status::GPS_OK_FIX_3D_RTK_FLOAT;
+                    interim_state.status = AP_GPS_FixType::RTK_FLOAT;
                 } else if (msg.sub_mode == UAVCAN_EQUIPMENT_GNSS_FIX2_SUB_MODE_RTK_FIXED) {
-                    interim_state.status = AP_GPS::GPS_Status::GPS_OK_FIX_3D_RTK_FIXED;
+                    interim_state.status = AP_GPS_FixType::RTK_FIXED;
                 }
+            } else if (msg.mode == UAVCAN_EQUIPMENT_GNSS_FIX2_MODE_PPP) {
+                interim_state.status = AP_GPS_FixType::PPP;
             }
         }
     }
@@ -384,8 +362,17 @@ void AP_GPS_DroneCAN::handle_fix2_msg(const uavcan_equipment_gnss_Fix2& msg, uin
         loc.lat = msg.latitude_deg_1e8 / 10;
         loc.lng = msg.longitude_deg_1e8 / 10;
         const int32_t alt_amsl_cm = msg.height_msl_mm / 10;
-        interim_state.have_undulation = true;
-        interim_state.undulation = (msg.height_msl_mm - msg.height_ellipsoid_mm) * 0.001;
+        // if ellipsoid height is not supported by the GPS driver (or always
+        // with older releases), AP_Periph reports height_ellipsoid_mm == height_msl_mm .
+        // only trust that we have a valid ellipsoid height if we've ever seen
+        // it different from msl
+        if (msg.height_msl_mm != msg.height_ellipsoid_mm) {
+            seen_valid_height_ellipsoid = true;
+        }
+        interim_state.have_undulation = seen_valid_height_ellipsoid;
+        if (seen_valid_height_ellipsoid) {
+            interim_state.undulation = (msg.height_msl_mm - msg.height_ellipsoid_mm) * 0.001;
+        }
         interim_state.location = loc;
         set_alt_amsl_cm(interim_state, alt_amsl_cm);
 
@@ -413,15 +400,14 @@ void AP_GPS_DroneCAN::handle_fix2_msg(const uavcan_equipment_gnss_Fix2& msg, uin
                 interim_state.have_speed_accuracy = false;
             }
         }
-
-        interim_state.num_sats = msg.sats_used;
     } else {
         interim_state.have_vertical_velocity = false;
         interim_state.have_vertical_accuracy = false;
         interim_state.have_horizontal_accuracy = false;
         interim_state.have_speed_accuracy = false;
-        interim_state.num_sats = 0;
     }
+
+    interim_state.num_sats = msg.sats_used;
 
     if (!seen_aux) {
         // if we haven't seen an Aux message then populate vdop and
@@ -466,11 +452,11 @@ void AP_GPS_DroneCAN::handle_fix2_msg(const uavcan_equipment_gnss_Fix2& msg, uin
 
     _new_data = true;
     if (!seen_message) {
-        if (interim_state.status == AP_GPS::GPS_Status::NO_GPS) {
+        if (interim_state.status == AP_GPS_FixType::NO_GPS) {
             // the first time we see a fix message we change from
             // NO_GPS to NO_FIX, indicating to user that a DroneCAN GPS
             // has been seen
-            interim_state.status = AP_GPS::GPS_Status::NO_FIX;
+            interim_state.status = AP_GPS_FixType::NONE;
         }
         seen_message = true;
     }
@@ -494,7 +480,7 @@ void AP_GPS_DroneCAN::handle_aux_msg(const uavcan_equipment_gnss_Auxiliary& msg)
 void AP_GPS_DroneCAN::handle_heading_msg(const ardupilot_gnss_Heading& msg)
 {
 #if GPS_MOVING_BASELINE
-    if (seen_relposheading && gps.mb_params[interim_state.instance].type.get() != 0) {
+    if (seen_relposheading && gps.params[interim_state.instance].mb_params.type.get() != 0) {
         // we prefer to use the relposheading to get yaw as it allows
         // the user to more easily control the relative antenna positions
         return;
@@ -512,6 +498,15 @@ void AP_GPS_DroneCAN::handle_heading_msg(const ardupilot_gnss_Heading& msg)
     if (interim_state.have_gps_yaw) {
         interim_state.gps_yaw_time_ms = AP_HAL::millis();
     }
+    // the Heading message cannot carry the antenna offset the yaw was
+    // calculated from (and for AP-origin senders such as an AP_Periph
+    // Heading fallback it may be level-assumed moving baseline yaw), so no
+    // attitude correction is possible here. Zero the offset so a stale value
+    // from an earlier relposheading calculation on this instance is never
+    // applied to it
+#if AP_GPS_MB_YAW_OFFSET_ENABLED
+    interim_state.mb_yaw_offset.zero();
+#endif
 
     interim_state.have_gps_yaw_accuracy = msg.heading_accuracy_valid;
     interim_state.gps_yaw_accuracy = degrees(msg.heading_accuracy_rad);
@@ -526,10 +521,12 @@ void AP_GPS_DroneCAN::handle_status_msg(const ardupilot_gnss_Status& msg)
     healthy = msg.healthy;
     status_flags = msg.status;
     if (error_code != msg.error_codes) {
+#if HAL_LOGGING_ENABLED
         AP::logger().Write_MessageF("GPS %d: error changed (0x%08x/0x%08x)",
                                     (unsigned int)(state.instance + 1),
                                     error_code,
                                     msg.error_codes);
+#endif
         error_code = msg.error_codes;
     }
 }
@@ -542,7 +539,11 @@ void AP_GPS_DroneCAN::handle_moving_baseline_msg(const ardupilot_gnss_MovingBase
 {
     WITH_SEMAPHORE(sem);
     if (role != AP_GPS::GPS_ROLE_MB_BASE) {
-        GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Incorrect Role set for DroneCAN GPS, %d should be Base", node_id);
+        const uint32_t now_ms = AP_HAL::millis();
+        if (now_ms - last_base_warning_ms > 5000) {
+            GCS_SEND_TEXT(MAV_SEVERITY_ERROR, "Incorrect Role set for DroneCAN GPS, %d should be Base", node_id);
+            last_base_warning_ms = now_ms;
+        }
         return;
     }
 
@@ -669,7 +670,10 @@ bool AP_GPS_DroneCAN::do_config()
     
     switch(cfg_step) {
         case STEP_SET_TYPE:
+            // GPS_TYPE was renamed GPS1_TYPE.  Request both and
+            // handle whichever we receive.
             ap_dronecan->get_parameter_on_node(node_id, "GPS_TYPE", &param_int_cb);
+            ap_dronecan->get_parameter_on_node(node_id, "GPS1_TYPE", &param_int_cb);
             break;
         case STEP_SET_MB_CAN_TX:
             if (role != AP_GPS::GPS_Role::GPS_ROLE_NORMAL) {
@@ -715,6 +719,9 @@ bool AP_GPS_DroneCAN::read(void)
         interim_state.vertical_accuracy = MIN(interim_state.vertical_accuracy, 1000.0);
         interim_state.speed_accuracy = MIN(interim_state.speed_accuracy, 1000.0);
 
+        // prevent announcing multiple times
+        interim_state.announced_detection = state.announced_detection;
+
         state = interim_state;
         if (interim_state.last_corrected_gps_time_us) {
             // If we were able to get a valid last_corrected_gps_time_us
@@ -727,7 +734,7 @@ bool AP_GPS_DroneCAN::read(void)
     }
     if (!seen_message) {
         // start with NO_GPS until we get first packet
-        state.status = AP_GPS::GPS_Status::NO_GPS;
+        state.status = AP_GPS_FixType::NO_GPS;
     }
 
     return false;
@@ -809,7 +816,7 @@ void AP_GPS_DroneCAN::inject_data(const uint8_t *data, uint16_t len)
         if (_rtcm_stream.buf == nullptr) {
             // give enough space for a full round from a NTRIP server with all
             // constellations
-            _rtcm_stream.buf = new ByteBuffer(2400);
+            _rtcm_stream.buf = NEW_NOTHROW ByteBuffer(2400);
             if (_rtcm_stream.buf == nullptr) {
                 return;
             }
@@ -826,7 +833,7 @@ void AP_GPS_DroneCAN::inject_data(const uint8_t *data, uint16_t len)
 bool AP_GPS_DroneCAN::handle_param_get_set_response_int(AP_DroneCAN* ap_dronecan, uint8_t node_id, const char* name, int32_t &value)
 {
     Debug("AP_GPS_DroneCAN: param set/get response from %d %s %ld\n", node_id, name, value);
-    if (strcmp(name, "GPS_TYPE") == 0 && cfg_step == STEP_SET_TYPE) {
+    if (((strcmp(name, "GPS_TYPE") == 0) || (strcmp(name, "GPS1_TYPE") == 0)) && (cfg_step == STEP_SET_TYPE)) {
         if (role == AP_GPS::GPS_ROLE_MB_BASE && value != AP_GPS::GPS_TYPE_UBLOX_RTK_BASE) {
             value = (int32_t)AP_GPS::GPS_TYPE_UBLOX_RTK_BASE;
             requires_save_and_reboot = true;

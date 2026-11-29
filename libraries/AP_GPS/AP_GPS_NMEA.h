@@ -72,7 +72,9 @@ public:
     // get lag in seconds
     bool get_lag(float &lag_sec) const override;
 
+#if HAL_LOGGING_ENABLED
     void Write_AP_Logger_Log_Startup_messages() const override;
+#endif
 
 private:
     /// Coding for the GPS sentences that the parser handles
@@ -89,6 +91,9 @@ private:
         _GPS_SENTENCE_UNIHEADINGA = 290, // extension for Unicore, uniheadinga, 20 fields
         _GPS_SENTENCE_OTHER = 0
     };
+
+    /// return the last term parsed for a sentence type, 0 if none
+    static uint8_t last_term_number(uint16_t sentence_type);
 
     /// Update the decode state machine with a new character
     ///

@@ -13,6 +13,10 @@
    along with this program.  If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "AP_BattMonitor_config.h"
+
+#if AP_BATTERY_ENABLED
+
 #include <AP_Common/AP_Common.h>
 #include <AP_HAL/AP_HAL.h>
 #include "AP_BattMonitor.h"
@@ -21,6 +25,28 @@
 #if AP_BATTERY_ESC_TELEM_OUTBOUND_ENABLED
 #include "AP_ESC_Telem/AP_ESC_Telem.h"
 #endif
+
+/*
+  All backends use the same parameter table and set of indices. Therefore, two
+  backends must not use the same index. The list of used indices and
+  corresponding backends is below.
+
+    1-6:    AP_BattMonitor_Analog.cpp
+    10-11:  AP_BattMonitor_SMBus.cpp
+    20:     AP_BattMonitor_Sum.cpp
+    22-24:  AP_BattMonitor_INA3221.cpp
+    25-26:  AP_BattMonitor_INA2xx.cpp
+    27-28:  AP_BattMonitor_INA2xx.cpp, AP_BattMonitor_INA239.cpp (legacy duplication)
+    30:     AP_BattMonitor_DroneCAN.cpp
+    36:     AP_BattMonitor_ESC.cpp
+    40-43:  AP_BattMonitor_FuelLevel_Analog.cpp
+    45-48:  AP_BattMonitor_FuelLevel_Analog.cpp
+    50-51:  AP_BattMonitor_Synthetic_Current.cpp
+    56-61:  AP_BattMonitor_AD7091R5.cpp
+    62:     AP_BattMonitor_TIBQ76952.cpp
+
+  Usage does not need to be contiguous. The maximum possible index is 63.
+*/
 
 /*
   base class constructor.
@@ -107,6 +133,16 @@ void AP_BattMonitor_Backend::update_resistance_estimate()
     _state.voltage_resting_estimate = _state.voltage + _state.current_amps * _state.resistance;
 }
 
+// return true if state of health can be provided and fills in soh_pct argument
+bool AP_BattMonitor_Backend::get_state_of_health_pct(uint8_t &soh_pct) const
+{
+    if (!_state.has_state_of_health_pct) {
+        return false;
+    }
+    soh_pct = _state.state_of_health_pct;
+    return true;
+}
+
 float AP_BattMonitor_Backend::voltage_resting_estimate() const
 {
     // resting voltage should always be greater than or equal to the raw voltage
@@ -154,6 +190,11 @@ AP_BattMonitor::Failsafe AP_BattMonitor_Backend::update_failsafes(void)
         return AP_BattMonitor::Failsafe::Low;
     }
 
+    // 5 second health timeout
+    if ((now - _state.last_healthy_ms) > 5000) {
+        return AP_BattMonitor::Failsafe::Unhealthy;
+    }
+
     // if we've gotten this far then battery is ok
     return AP_BattMonitor::Failsafe::None;
 }
@@ -186,10 +227,10 @@ bool AP_BattMonitor_Backend::arming_checks(char * buffer, size_t buflen) const
     bool result = update_check(buflen, buffer, !_state.healthy, "unhealthy");
     result = result && update_check(buflen, buffer, below_arming_voltage, "below minimum arming voltage");
     result = result && update_check(buflen, buffer, below_arming_capacity, "below minimum arming capacity");
-    result = result && update_check(buflen, buffer, low_voltage,  "low voltage failsafe");
-    result = result && update_check(buflen, buffer, low_capacity, "low capacity failsafe");
     result = result && update_check(buflen, buffer, critical_voltage, "critical voltage failsafe");
     result = result && update_check(buflen, buffer, critical_capacity, "critical capacity failsafe");
+    result = result && update_check(buflen, buffer, low_voltage,  "low voltage failsafe");
+    result = result && update_check(buflen, buffer, low_capacity, "low capacity failsafe");
     result = result && update_check(buflen, buffer, fs_capacity_inversion, "capacity failsafe critical >= low");
     result = result && update_check(buflen, buffer, fs_voltage_inversion, "voltage failsafe critical >= low");
 
@@ -324,3 +365,5 @@ void AP_BattMonitor_Backend::update_consumed(AP_BattMonitor::BattMonitor_State &
         state.consumed_wh  += 0.001 * mah * state.voltage;
     }
 }
+
+#endif  // AP_BATTERY_ENABLED

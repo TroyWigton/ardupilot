@@ -12,8 +12,6 @@
 // storage object
 StorageAccess AP_Rally::_storage(StorageManager::StorageRally);
 
-assert_storage_size<RallyLocation, 15> _assert_storage_size_RallyLocation;
-
 #if APM_BUILD_COPTER_OR_HELI
   #define RALLY_LIMIT_KM_DEFAULT 0.3f
   #define RALLY_INCLUDE_HOME_DEFAULT 1
@@ -56,6 +54,8 @@ const AP_Param::GroupInfo AP_Rally::var_info[] = {
 // constructor
 AP_Rally::AP_Rally()
 {
+    ASSERT_STORAGE_SIZE(RallyLocation, 15);
+
 #if CONFIG_HAL_BOARD == HAL_BOARD_SITL
     if (_singleton != nullptr) {
         AP_HAL::panic("Rally must be singleton");
@@ -68,7 +68,7 @@ AP_Rally::AP_Rally()
 // get a rally point from EEPROM
 bool AP_Rally::get_rally_point_with_index(uint8_t i, RallyLocation &ret) const
 {
-    if (i >= (uint8_t) _rally_point_total_count) {
+    if (i >= _rally_point_total_count) {
         return false;
     }
 
@@ -79,6 +79,17 @@ bool AP_Rally::get_rally_point_with_index(uint8_t i, RallyLocation &ret) const
     }
 
     return true; 
+}
+
+// Get rally point as a location
+bool AP_Rally::get_rally_location_with_index(uint8_t i, Location &ret) const
+{
+    RallyLocation rally_loc;
+    if (!get_rally_point_with_index(i, rally_loc)) {
+        return false;
+    }
+    ret = rally_location_to_location(rally_loc);
+    return true;
 }
 
 void AP_Rally::truncate(uint8_t num)
@@ -104,7 +115,7 @@ bool AP_Rally::append(const RallyLocation &loc)
 // save a rally point to EEPROM - this assumes that the RALLY_TOTAL param has been incremented beforehand, which is the case in Mission Planner
 bool AP_Rally::set_rally_point_with_index(uint8_t i, const RallyLocation &rallyLoc)
 {
-    if (i >= (uint8_t) _rally_point_total_count) {
+    if (i >= _rally_point_total_count) {
         return false;
     }
 
@@ -116,7 +127,9 @@ bool AP_Rally::set_rally_point_with_index(uint8_t i, const RallyLocation &rallyL
 
     _last_change_time_ms = AP_HAL::millis();
 
+#if HAL_LOGGING_ENABLED
     AP::logger().Write_RallyPoint(_rally_point_total_count, i, rallyLoc);
+#endif
 
     return true;
 }
@@ -140,7 +153,7 @@ bool AP_Rally::find_nearest_rally_point(const Location &current_loc, RallyLocati
 {
     float min_dis = -1;
 
-    for (uint8_t i = 0; i < (uint8_t) _rally_point_total_count; i++) {
+    for (uint8_t i = 0; i < _rally_point_total_count; i++) {
         RallyLocation next_rally;
         if (!get_rally_point_with_index(i, next_rally)) {
             continue;

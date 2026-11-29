@@ -14,9 +14,12 @@
  */
 #pragma once
 
+#include "config.h"
+
 #include <AP_Param/AP_Param.h>
 #include "transition.h"
 #include <AP_Motors/AP_MotorsTailsitter.h>
+#include <AP_Logger/LogStructure.h>
 
 class QuadPlane;
 class AP_MotorsMulticopter;
@@ -66,9 +69,11 @@ public:
     // return true if pitch control should be relaxed
     bool relax_pitch();
 
+    // Write tailsitter specific log
+    void write_log();
+
     // tailsitter speed scaler
     float last_spd_scaler = 1.0f; // used to slew rate limiting with TAILSITTER_GSCL_ATT_THR option
-    float log_spd_scaler; // for QTUN log
 
     static const struct AP_Param::GroupInfo var_info[];
 
@@ -91,28 +96,50 @@ public:
     AP_Int8 transition_angle_vtol;
     AP_Float transition_rate_vtol;
     AP_Float transition_throttle_vtol;
-    AP_Int8 input_type;
+    AP_UInt8 input_type;
     AP_Float vectored_forward_gain;
     AP_Float vectored_hover_gain;
     AP_Float vectored_hover_power;
     AP_Float throttle_scale_max;
     AP_Float gain_scaling_min;
     AP_Float max_roll_angle;
-    AP_Int16 motor_mask;
+    AP_UInt16 motor_mask;
     AP_Float scaling_speed_min;
     AP_Float scaling_speed_max;
-    AP_Int16 gain_scaling_mask;
+    AP_UInt16 gain_scaling_mask;
     AP_Float disk_loading;
     AP_Float VTOL_roll_scale;
     AP_Float VTOL_pitch_scale;
     AP_Float VTOL_yaw_scale;
     AP_Float disk_loading_min_outflow;
 
+#if AP_MOTORS_TAILSITTER_ENABLED
     AP_MotorsTailsitter* tailsitter_motors;
+#endif  // AP_MOTORS_TAILSITTER_ENABLED
 
 private:
 
+    // Tailsitter specific log message
+    struct PACKED log_tailsitter {
+        LOG_PACKET_HEADER;
+        uint64_t time_us;
+        float throttle_scaler;
+        float speed_scaler;
+        float min_throttle;
+    };
+
+    // Data to be logged
+    struct {
+        float throttle_scaler;
+        float speed_scaler;
+        float min_throttle;
+    } log_data;
+
+
     bool setup_complete;
+
+    // true if Q_FRAME_CLASS is the dual-motor tailsitter frame (AP_MotorsTailsitter)
+    bool is_dual_motor_frame() const;
 
     // true when flying a tilt-vectored tailsitter
     bool _is_vectored;
@@ -124,7 +151,7 @@ private:
     bool _have_elevon;
     bool _have_v_tail;
 
-    // refences for convenience
+    // references for convenience
     QuadPlane& quadplane;
     AP_MotorsMulticopter*& motors;
 
@@ -148,14 +175,14 @@ public:
 
     void force_transition_complete() override;
 
-    bool complete() const override { return transition_state == TRANSITION_DONE; }
+    bool complete() const override { return transition_state == State::DONE; }
 
     // setup for the transition back to fixed wing
     void restart() override;
 
     uint8_t get_log_transition_state() const override { return static_cast<uint8_t>(transition_state); }
 
-    bool active() const override { return transition_state != TRANSITION_DONE; }
+    bool active_frwd() const override { return transition_state == State::ANGLE_WAIT_FW; }
 
     bool show_vtol_view() const override;
 
@@ -171,10 +198,10 @@ public:
 
 private:
 
-    enum {
-        TRANSITION_ANGLE_WAIT_FW,
-        TRANSITION_ANGLE_WAIT_VTOL,
-        TRANSITION_DONE
+    enum class State {
+        ANGLE_WAIT_FW   = 0,
+        ANGLE_WAIT_VTOL = 1,
+        DONE            = 2,
     } transition_state;
 
     // for transition to VTOL flight

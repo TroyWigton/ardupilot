@@ -15,7 +15,7 @@
 /*
   simulate Hirth EFI system
 
-./Tools/autotest/sim_vehicle.py --gdb --debug -v ArduPlane -A --uartF=sim:hirth --speedup=1
+./Tools/autotest/sim_vehicle.py --gdb --debug -v ArduPlane -A --serial5=sim:hirth --speedup=1
 param set SERIAL5_PROTOCOL 24
 param set SIM_EFI_TYPE 6
 param set EFI_TYPE 6
@@ -29,7 +29,7 @@ status EFI_STATUS
 #pragma once
 
 #include <SITL/SITL.h>
-#include <AP_HAL/utility/Socket.h>
+#include <AP_HAL/utility/Socket_native.h>
 #include "SIM_SerialDevice.h"
 
 namespace SITL {
@@ -39,12 +39,12 @@ public:
 
     using SerialDevice::SerialDevice;
 
-    void update();
+    void update(const class Aircraft &aircraft);
 
 private:
 
     void update_receive();
-    void update_send();
+    void update_send(const class Aircraft &aircraft);
 
     void assert_receive_size(uint8_t receive_size);
 
@@ -80,7 +80,7 @@ private:
         }
     };
 
-    void send_record1();
+    void send_record1(const class Aircraft &aircraft);
     void send_record2();
     void send_record3();
 
@@ -225,11 +225,11 @@ private:
 
     uint16_t engine_status_field_value() const;
 
-    void init();
+    void init(const class Aircraft &aircraft);
     bool init_done = false;
 
     // engine model:
-    void update_engine_model();
+    void update_engine_model(const class Aircraft &aircraft);
     struct {
         float cht1_temperature;  // engine reports in deg-C
         float cht2_temperature;

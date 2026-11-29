@@ -37,8 +37,8 @@ const uint8_t AP_GPS_SIRF::_initialisation_blob[] = {
     0xa0, 0xa2, 0x00, 0x08, 0xa6, 0x00, 0x29, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0xb0, 0xb3 
 };
 
-AP_GPS_SIRF::AP_GPS_SIRF(AP_GPS &_gps, AP_GPS::GPS_State &_state, AP_HAL::UARTDriver *_port) :
-    AP_GPS_Backend(_gps, _state, _port)
+AP_GPS_SIRF::AP_GPS_SIRF(AP_GPS &_gps, AP_GPS::Params &_params, AP_GPS::GPS_State &_state, AP_HAL::UARTDriver *_port) :
+    AP_GPS_Backend(_gps, _params, _state, _port)
 {
     gps.send_blob_start(state.instance, (const char *)_initialisation_blob, sizeof(_initialisation_blob));
 }
@@ -174,12 +174,12 @@ AP_GPS_SIRF::_parse_gps(void)
     case MSG_GEONAV:
         //time                    = _swapl(&_buffer.nav.time);
         // parse fix type
-        if (_buffer.nav.fix_invalid) {
-            state.status = AP_GPS::NO_FIX;
-        }else if ((_buffer.nav.fix_type & FIX_MASK) == FIX_3D) {
-            state.status = AP_GPS::GPS_OK_FIX_3D;
+        if (be16toh(_buffer.nav.fix_invalid)) {
+            state.status = AP_GPS_FixType::NONE;
+        }else if ((be16toh(_buffer.nav.fix_type) & FIX_MASK) == FIX_3D) {
+            state.status = AP_GPS_FixType::FIX_3D;
         }else{
-            state.status = AP_GPS::GPS_OK_FIX_2D;
+            state.status = AP_GPS_FixType::FIX_2D;
         }
         state.location.lat      = int32_t(be32toh(_buffer.nav.latitude));
         state.location.lng      = int32_t(be32toh(_buffer.nav.longitude));
@@ -188,8 +188,8 @@ AP_GPS_SIRF::_parse_gps(void)
         state.undulation = (alt_amsl - alt_ellipsoid)*0.01;
         state.have_undulation = true;
         set_alt_amsl_cm(state, alt_amsl);
-        state.ground_speed      = int32_t(be32toh(_buffer.nav.ground_speed))*0.01f;
-        state.ground_course     = wrap_360(int16_t(be16toh(_buffer.nav.ground_course)*0.01f));
+        state.ground_speed      = be16toh(_buffer.nav.ground_speed)*0.01f;
+        state.ground_course     = wrap_360(be16toh(_buffer.nav.ground_course)*0.01f);
         state.num_sats          = _buffer.nav.satellites;
         fill_3d_velocity();
         return true;

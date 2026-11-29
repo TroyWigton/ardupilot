@@ -1,3 +1,7 @@
+#include "AP_Mount_config.h"
+
+#if HAL_SOLO_GIMBAL_ENABLED
+
 #include <AP_HAL/AP_HAL.h>
 
 // uncomment this to force the optimisation of this code, note that
@@ -9,7 +13,6 @@
 #endif
 
 #include "SoloGimbalEKF.h"
-#if HAL_SOLO_GIMBAL_ENABLED
 #include <AP_Param/AP_Param.h>
 #include <AP_NavEKF/AP_Nav_Common.h>
 #include <AP_AHRS/AP_AHRS.h>
@@ -78,7 +81,7 @@ void SoloGimbalEKF::RunEKF(float delta_time, const Vector3f &delta_angles, const
 
         const auto &_ahrs = AP::ahrs();
 
-        if (_ahrs.get_filter_status(main_ekf_status)) {
+        if (_ahrs.get_filter_status_for_configured_backend(main_ekf_status)) {
             if (main_ekf_status.flags.attitude) {
                 main_ekf_healthy = true;
             }
@@ -619,7 +622,7 @@ void SoloGimbalEKF::fuseVelocity()
             Vector3f measVelNED;
             nav_filter_status main_ekf_status;
 
-            if (_ahrs.get_filter_status(main_ekf_status)) {
+            if (_ahrs.get_filter_status_for_configured_backend(main_ekf_status)) {
                 if (main_ekf_status.flags.horiz_vel) {
                     UNUSED_RESULT(_ahrs.get_velocity_NED(measVelNED));
                 }
